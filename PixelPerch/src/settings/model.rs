@@ -51,6 +51,9 @@ pub enum Control {
     Player,
     /// The languages as chips (`general.language`).
     Language,
+    KometLauncher,
+    Komet(crate::komet::ui::Action),
+    KometText(&'static str),
 }
 
 pub struct Row {
@@ -180,11 +183,12 @@ pub fn pages() -> Vec<Page> {
                     Control::Choice {
                         table: "island",
                         key: "idle",
-                        options: &[("clock", k!("Clock")), ("line", k!("Thin line")), ("pill", k!("Empty pill"))],
+                        options: &[("clock", k!("Clock")), ("line", k!("Thin line")), ("pill", k!("Empty pill")), ("hidden", k!("Hidden"))],
                         get: |c| match c.island.idle {
                             Idle::Clock => "clock",
                             Idle::Line => "line",
                             Idle::Pill => "pill",
+                            Idle::Hidden => "hidden",
                         },
                     },
                 ).apart(),
@@ -208,6 +212,16 @@ pub fn pages() -> Vec<Page> {
             colour: Rgba(0xC9, 0x4F, 0xE0, 0xFF),
             rows: vec![
                 row(k!("Theme"), k!("Colours of the island"), Control::Themes),
+                row(
+                    k!("Windows accent colour"),
+                    k!("Themes without an accent of their own use it, and follow when it changes"),
+                    toggle("general", "windows_accent", |c| c.general.windows_accent),
+                ),
+                row(
+                    k!("Opacity"),
+                    k!("Lower shows more of what is behind the island and the dock"),
+                    slider("island", "opacity", crate::config::OPACITY_MIN, 100.0, 5.0, "%", |c| c.active_theme().opacity()),
+                ),
                 row(k!("Solid when closed"), k!("Windows behind don't show through; music colours still do"), toggle("island", "solid", |c| c.island.solid)),
                 row(
                     k!("Shape"),
@@ -236,6 +250,7 @@ pub fn pages() -> Vec<Page> {
             rows: vec![
                 row(k!("Open after hovering"), k!("How long the pointer rests before it opens"), slider("island", "hover_delay_ms", 0.0, 1000.0, 50.0, " ms", |c| c.island.hover_delay_ms as f32)),
                 row(k!("Close after leaving"), "", slider("island", "collapse_delay_ms", 100.0, 1500.0, 50.0, " ms", |c| c.island.collapse_delay_ms as f32)),
+                row(k!("Closed content delay"), k!("How soon the clock and other content reappear when closing"), slider("island", "closed_content_delay_ms", 0.0, crate::config::MAX_CLOSED_CONTENT_DELAY_MS as f32, 50.0, " ms", |c| c.island.closed_content_delay_ms as f32)),
                 row(k!("Popup time"), k!("How long volume, caps lock… popups stay"), slider("popups", "duration_ms", 800.0, 5000.0, 100.0, " ms", |c| c.popups.duration_ms as f32)),
             ],
         },
@@ -250,6 +265,8 @@ pub fn pages() -> Vec<Page> {
                 row(k!("Caps Lock"), "", toggle("popups", "caps_lock", |c| c.popups.caps_lock)),
                 row(k!("Brightness"), "", toggle("popups", "brightness", |c| c.popups.brightness)),
                 row(k!("Bluetooth devices"), "", toggle("popups", "bluetooth", |c| c.popups.bluetooth)),
+                row(k!("Bluetooth devices disconnecting"), "", toggle("popups", "bluetooth_gone", |c| c.popups.bluetooth_gone)),
+                row(k!("Wi-Fi"), k!("When a network connects or disconnects"), toggle("popups", "wifi", |c| c.popups.wifi)),
                 row(k!("Notifications"), k!("New notifications drop down from the island"), toggle("popups", "notifications", |c| c.popups.notifications)),
             ],
         },
@@ -352,6 +369,19 @@ pub fn pages() -> Vec<Page> {
                         },
                     },
                 ),
+                row(
+                    k!("Tray icons"),
+                    k!("With more than one screen"),
+                    Control::Choice {
+                        table: "taskbar",
+                        key: "tray",
+                        options: &[("primary", k!("Main screen")), ("all", k!("Every screen"))],
+                        get: |c| match c.taskbar.tray {
+                            BarMonitors::Primary => "primary",
+                            BarMonitors::All => "all",
+                        },
+                    },
+                ),
                 row(k!("Unread badges"), k!("Counts an app's new notifications on its icon"), toggle("taskbar", "badges", |c| c.taskbar.badges)).apart(),
                 row(
                     k!("Start button"),
@@ -417,17 +447,6 @@ pub fn pages() -> Vec<Page> {
                 row(k!("Icon size"), k!("How large the app icons are"), slider("taskbar", "icons", 100.0, 150.0, 10.0, "%", |c| c.taskbar.icons.clamp(100.0, 150.0))),
                 row(k!("Gap from edge"), k!("Space between an island dock and the screen edge"), slider("taskbar", "gap", 0.0, 24.0, 1.0, "", |c| c.taskbar.gap.clamp(0.0, 24.0))),
             ],
-        },
-        Page {
-            title: k!("Start menu"),
-            glyph: '\u{E71D}',
-            subtitle: k!("Komet in place of Windows' Start menu"),
-            colour: Rgba(0x9B, 0x59, 0xD0, 0xFF),
-            rows: vec![row(
-                k!("Komet as the Start menu"),
-                k!("Runs Komet beside PixelPerch: the dock's Start button and the Windows key open it, with Komet's own look and settings"),
-                toggle("komet", "enabled", |c| c.komet.enabled),
-            )],
         },
         Page {
             title: k!("Tabs"),
@@ -507,6 +526,7 @@ pub fn pages() -> Vec<Page> {
                     toggle("music", "lyrics", |c| c.music.lyrics),
                 ),
                 row(k!("Island in the music's colour"), k!("While something plays"), toggle("music", "tint", |c| c.music.tint)),
+                row(k!("Clock while music plays"), k!("On the closed island, between the cover and the bars"), toggle("music", "clock", |c| c.music.clock)),
                 row(k!("Only icons on the buttons"), k!("Under the record: the apps' icons, without their names"), toggle("music", "icons_only", |c| c.music.icons_only)),
                 row(k!("Player to follow"), k!("When several apps have music, the island shows this one"), Control::Player),
             ],
@@ -549,8 +569,38 @@ pub fn pages() -> Vec<Page> {
                 row(k!("Muted apps"), k!("These never pop up"), Control::Muted),
             ],
         },
+        komet_page(),
         Page { title: k!("Data & about"), glyph: '\u{E946}', subtitle: k!("Where things are kept, and the version"), colour: Rgba(0xA0, 0x71, 0x4F, 0xFF), rows: vec![row(k!("Data folder"), k!("Settings and clipboard history live here"), Control::DataFolder), row(k!("Updates"), "", Control::Updates)] },
     ]
+}
+
+fn komet_page() -> Page {
+    let mut rows = vec![
+        row(k!("Launcher"), "", Control::KometLauncher),
+        row(k!("Global shortcut"), k!("Open Komet from anywhere in Windows"), toggle("komet", "shortcuts", |c| c.komet.shortcuts)),
+        row(k!("Shortcut"), k!("Enter to save. For example, Win or Ctrl+Alt+Space"), Control::KometText("shortcut")),
+        row(k!("Replace Start"), k!("Use Komet for the Windows key and Start button"), toggle("komet", "replace_start", |c| {
+            c.komet.replace_start.unwrap_or_else(|| crate::komet::window::config(&c.komet).replace_start)
+        })),
+        row(k!("Launcher language"), "", Control::Choice {
+            table: "komet", key: "language",
+            options: &[("en", "English"), ("es", "Español"), ("vi", "Tiếng Việt")],
+            get: |c| ["en", "es", "vi"][crate::komet::window::config(&c.komet).language],
+        }),
+        row(k!("Portable app folders"), k!("Separate paths with a semicolon. Enter to save"), Control::KometText("portable_paths")),
+    ];
+    for (i, action) in crate::komet::ui::SETTINGS_ROWS.into_iter().enumerate() {
+        let mut setting = row("", "", Control::Komet(action));
+        setting.apart = i == 0;
+        rows.push(setting);
+    }
+    Page {
+        title: "Komet",
+        glyph: '\u{E721}',
+        subtitle: k!("Search, shortcuts and launcher appearance"),
+        colour: Rgba(0x78, 0x62, 0xC8, 0xFF),
+        rows,
+    }
 }
 
 /// The `panels` list after switching `name` on or off; switched-on tabs go
@@ -606,8 +656,33 @@ mod tests {
                 let text = set_value("", table, key, &value);
                 let parsed = crate::config::parse(&text);
                 assert!(parsed.is_ok(), "{table}.{key} = {value}: {:?}", parsed.err());
-                assert_eq!(parsed.unwrap(), c, "{table}.{key} default must round-trip");
+                let mut parsed = parsed.unwrap();
+                // Until it is moved, the opacity shown is the theme's own.
+                if key == "opacity" {
+                    assert_eq!(parsed.active_theme().tint, c.active_theme().tint);
+                    continue;
+                }
+                if table == "komet" && matches!(key, "replace_start" | "language") {
+                    // An explicit override writes the effective legacy value.
+                    assert_eq!(crate::komet::window::config(&parsed.komet), crate::komet::window::config(&c.komet));
+                    parsed.komet = c.komet.clone();
+                }
+                assert_eq!(parsed, c, "{table}.{key} default must round-trip");
             }
+        }
+    }
+
+    #[test]
+    fn closed_content_delay_accepts_immediate_and_two_second_reveals() {
+        let page = pages().into_iter().find(|p| p.title == "Behaviour").unwrap();
+        let row = page.rows.into_iter().find(|r| {
+            matches!(r.control, Control::Slider { table: "island", key: "closed_content_delay_ms", .. })
+        }).unwrap();
+        let Control::Slider { table, key, min, max, step, get, .. } = row.control else { unreachable!() };
+        for delay in [0, 2000] {
+            let snapped = slider_value((delay as f32 - min) / (max - min), min, max, step);
+            let text = set_value("", table, key, &slider_toml(snapped, step));
+            assert_eq!(get(&crate::config::parse(&text).unwrap()), delay as f32);
         }
     }
 
@@ -626,7 +701,7 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            ["enabled", "shape", "width", "edge", "autohide", "hide", "under", "monitors", "apps", "badges", "start_logo", "start", "search", "mic", "network", "net_speed", "sound", "language", "battery", "quick", "clock", "wheel_volume", "desktop", "desktop_line", "zoom", "speed", "height", "icons", "gap"]
+            ["enabled", "shape", "width", "edge", "autohide", "hide", "under", "monitors", "apps", "tray", "badges", "start_logo", "start", "search", "mic", "network", "net_speed", "sound", "language", "battery", "quick", "clock", "wheel_volume", "desktop", "desktop_line", "zoom", "speed", "height", "icons", "gap"]
         );
     }
 
@@ -659,9 +734,9 @@ mod tests {
     fn rows_are_grouped_into_cards() {
         assert_eq!(cards_of("General"), [0..3, 3..8, 8..11, 11..12]);
         // The theme cards stand alone; sizes and corners each have their own card.
-        assert_eq!(cards_of("Appearance"), [0..1, 1..3, 3..7, 7..10]);
+        assert_eq!(cards_of("Appearance"), [0..1, 1..5, 5..9, 9..12]);
         let behaviour = cards_of("Behaviour");
-        assert_eq!((behaviour.len(), behaviour[0].clone()), (1, 0..3));
+        assert_eq!((behaviour.len(), behaviour[0].clone()), (1, 0..4));
         assert_eq!(cards_of("Data & about"), [0..1, 1..2]);
         let tabs = cards_of("Tabs");
         assert_eq!(tabs[0], 0..PANELS.len(), "tabs on and off share the first card");

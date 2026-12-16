@@ -125,22 +125,6 @@ fn patiently(act: impl Fn() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Komet, the Start menu, when this build carries it: beside the app, which
-/// starts it from there. A build of one's own goes elsewhere, in
-/// `[komet] path`.
-fn beside(dir: &Path) {
-    if crate::komet::EMBEDDED.is_empty() {
-        return;
-    }
-    let file = dir.join(crate::komet::EXE);
-    if std::fs::read(&file).is_ok_and(|bytes| bytes == crate::komet::EMBEDDED) {
-        return;
-    }
-    if let Err(e) = patiently(|| std::fs::write(&file, crate::komet::EMBEDDED)) {
-        log::debug(&format!("setup: no Komet beside the app: {e}"));
-    }
-}
-
 /// At the app's start: what it took the place of goes.
 pub fn tidy(dir: &Path) {
     let old = dir.join(OLD);
@@ -177,7 +161,6 @@ pub fn install(dir: &Path, notifications: bool) -> Result<Option<Outcome>, Strin
     if let Err(e) = list(dir, program.len()) {
         log::debug(&format!("setup: not in the list of apps: {e}"));
     }
-    beside(dir);
     if let Err(e) = shortcut(dir) {
         log::debug(&format!("setup: no shortcut: {e}"));
     }
@@ -196,7 +179,6 @@ pub fn update(dir: &Path) -> Result<(), String> {
         stage(&program, dir).map_err(|e| e.to_string())?;
         quit_running()?;
         swap(dir).map_err(|e| e.to_string())?;
-        beside(dir);
         // Copies that were only unpacked aren't in Windows' list.
         if installed().is_some_and(|d| d == dir) {
             let _ = list(dir, program.len()).inspect_err(|e| log::debug(&format!("setup: {e}")));
@@ -293,6 +275,7 @@ pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
     if let Err(e) = crate::autostart::remove() {
         log::debug(&format!("setup: {e}"));
     }
+    crate::komet::startup::remove(&dir.join("data").join("komet"));
     if let Some(link) = shortcut_file() {
         let _ = std::fs::remove_file(link);
     }

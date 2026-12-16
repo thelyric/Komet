@@ -2,9 +2,9 @@
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, MF_SEPARATOR, MF_STRING, SetForegroundWindow,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, SetForegroundWindow, SetTimer,
     TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, w};
@@ -12,9 +12,16 @@ use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 use crate::i18n::tr;
 use crate::events::WM_APP_TRAY;
 
+pub const ICON_ID: u32 = 1;
+pub(crate) const ICON_TIP: &str = "PixelPerch";
+pub const TIMER_RETRY_TRAY: usize = 14;
+const RETRY_MS: u32 = 1000;
+const RETRY_COUNT: u8 = 5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayCommand {
     OpenSettings,
+    OpenKomet,
     TogglePause,
     Restart,
     Quit,
@@ -30,6 +37,7 @@ const ID_RESTART: u32 = 3;
 const ID_QUIT: u32 = 4;
 const ID_SHOW_TASKBAR: u32 = 5;
 const ID_UPDATE: u32 = 6;
+const ID_KOMET: u32 = 7;
 /// A separator line in `menu_items`.
 const SEPARATOR: u32 = 0;
 
@@ -38,7 +46,7 @@ const SEPARATOR: u32 = 0;
 /// "Install update" only when there is one.
 pub fn menu_items(paused: bool, taskbar: bool, update: bool) -> Vec<(u32, &'static str)> {
     let mut items = if update { vec![(ID_UPDATE, tr("Install update")), (SEPARATOR, "")] } else { Vec::new() };
-    items.extend([(ID_SETTINGS, tr("Settings")), (ID_PAUSE, if paused { tr("Show notch") } else { tr("Pause notch") })]);
+    items.extend([(ID_SETTINGS, tr("Settings")), (ID_KOMET, "Komet"), (ID_PAUSE, if paused { tr("Show notch") } else { tr("Pause notch") })]);
     if taskbar {
         items.push((ID_SHOW_TASKBAR, tr("Show Windows taskbar")));
     }
@@ -48,52 +56,65 @@ pub fn menu_items(paused: bool, taskbar: bool, update: bool) -> Vec<(u32, &'stat
 
 pub struct Tray {
     hwnd: HWND,
-    /// Whether the icon is added right now (off in Settings: hidden).
-    shown: bool,
+    visible: bool,
+    retries_left: u8,
 }
 
 impl Tray {
-    /// Adds the icon when `show`. Call again after Explorer restarts
-    /// (`TaskbarCreated`) to re-add it.
-    pub fn add(hwnd: HWND, show: bool) -> Tray {
-        let mut tray = Tray { hwnd, shown: false };
-        tray.set_visible(show);
-        tray
+    pub fn new(hwnd: HWND) -> Self {
+        Self { hwnd, visible: false, retries_left: 0 }
     }
 
     /// Shows or hides the icon (the `general.show_tray_icon` setting).
     pub fn set_visible(&mut self, show: bool) {
-        if show == self.shown {
+        if show == self.visible {
             return;
         }
-        self.shown = show;
+        self.visible = show;
         if show {
-            self.add_icon();
+            self.readd();
         } else {
+            self.cancel_retry();
             self.remove_icon();
         }
     }
 
-    /// Re-adds the icon after Explorer restarted (it drops them all); does
-    /// nothing while it is hidden.
-    pub fn readd(&self) {
-        if self.shown {
-            self.add_icon();
+    /// Registers again when the taskbar changes, retrying if the shell is still starting.
+    pub fn readd(&mut self) {
+        if !self.visible {
+            return;
+        }
+        self.cancel_retry();
+        if !self.add_icon() {
+            self.retries_left = RETRY_COUNT;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_RETRY_TRAY, RETRY_MS, None) };
         }
     }
 
-    fn add_icon(&self) {
+    pub fn retry(&mut self) {
+        if self.retries_left == 0 {
+            return;
+        }
+        self.retries_left -= 1;
+        if self.add_icon() || self.retries_left == 0 {
+            self.cancel_retry();
+        }
+    }
+
+    fn cancel_retry(&mut self) {
+        self.retries_left = 0;
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_RETRY_TRAY); }
+    }
+
+    fn add_icon(&self) -> bool {
         unsafe {
             let mut nid = self.data();
             nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             nid.uCallbackMessage = WM_APP_TRAY;
-            // Icon resource 1 from res/app.rc.
-            if let Ok(inst) = GetModuleHandleW(None) {
-                nid.hIcon = LoadIconW(Some(inst.into()), PCWSTR(1 as _)).unwrap_or_default();
-            }
-            let tip: Vec<u16> = "PixelPerch".encode_utf16().collect();
+            nid.hIcon = notification_icon();
+            let tip: Vec<u16> = ICON_TIP.encode_utf16().collect();
             nid.szTip[..tip.len()].copy_from_slice(&tip);
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
         }
     }
 
@@ -104,7 +125,7 @@ impl Tray {
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() }
+        NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: ICON_ID, ..Default::default() }
     }
 
     /// Shows the menu at the cursor and returns the chosen command.
@@ -138,6 +159,7 @@ impl Tray {
             let _ = DestroyMenu(menu);
             match cmd.0 as u32 {
                 ID_SETTINGS => Some(TrayCommand::OpenSettings),
+                ID_KOMET => Some(TrayCommand::OpenKomet),
                 ID_PAUSE => Some(TrayCommand::TogglePause),
                 ID_RESTART => Some(TrayCommand::Restart),
                 ID_QUIT => Some(TrayCommand::Quit),
@@ -149,8 +171,35 @@ impl Tray {
     }
 }
 
+/// Shared icon resource 1 from res/app.rc.
+pub(crate) fn notification_icon() -> HICON {
+    unsafe {
+        GetModuleHandleW(None)
+            .and_then(|inst| LoadIconW(Some(inst.into()), PCWSTR(1 as _)))
+            .unwrap_or_default()
+    }
+}
+
+/// Reports a feature's message through the existing PixelPerch icon.
+pub fn notice(hwnd: HWND, title: &str, message: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: ICON_ID,
+        uFlags: NIF_INFO, dwInfoFlags: NIIF_INFO, ..Default::default()
+    };
+    let fill = |dest: &mut [u16], value: &str| {
+        let length = dest.len() - 1;
+        for (d, v) in dest[..length].iter_mut().zip(value.encode_utf16()) {
+            *d = v;
+        }
+    };
+    fill(&mut data.szInfoTitle, title);
+    fill(&mut data.szInfo, message);
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &data); }
+}
+
 impl Drop for Tray {
     fn drop(&mut self) {
+        self.cancel_retry();
         self.remove_icon();
     }
 }

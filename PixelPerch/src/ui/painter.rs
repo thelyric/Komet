@@ -30,6 +30,8 @@ use windows::core::{HSTRING, Interface, Result, w};
 use crate::config::{Rgba, Theme};
 use crate::i18n::Lang;
 use crate::layout::RectF;
+use crate::ui::hover::Shape;
+use super::fonts;
 
 /// Drawings are this many units wide and high.
 const SVG_SIDE: f32 = 24.0;
@@ -88,6 +90,9 @@ pub struct Painter<'a> {
     dwrite: &'a IDWriteFactory,
     cache: &'a TextCache,
     brush: ID2D1SolidColorBrush,
+    /// The filled shapes drawn so far, for the light under the pointer; `None`
+    /// where nobody asks for them.
+    shapes: Option<Vec<Shape>>,
 }
 
 /// Sets `ctx` up for DIPs at `scale`. The surface may be an atlas: `offset`
@@ -118,13 +123,35 @@ pub fn draw_on<F: FnOnce(&mut Painter)>(
         place(&ctx, scale, offset);
         ctx.Clear(Some(&D2D1_COLOR_F::default()));
         let brush = ctx.CreateSolidColorBrush(&d2d_color(theme.text), None)?;
-        let mut p = Painter { ctx, theme, dwrite, cache, brush };
+        let mut p = Painter { ctx, theme, dwrite, cache, brush, shapes: None };
         f(&mut p);
         interop.EndDraw()
     }
 }
 
 impl Painter<'_> {
+    /// From here on, keeps the shapes that are drawn (see `take_shapes`).
+    pub fn keep_shapes(&mut self) {
+        self.shapes = Some(Vec::new());
+    }
+
+    /// The shapes drawn since `keep_shapes`.
+    pub fn take_shapes(&mut self) -> Vec<Shape> {
+        self.shapes.take().unwrap_or_default()
+    }
+
+    /// Says where the light under the pointer goes for something that is not
+    /// drawn as a filled shape of its own. Draws nothing.
+    pub fn light_as(&mut self, rect: RectF, radius: f32) {
+        self.note(Shape { rect, radius, meant: true });
+    }
+
+    fn note(&mut self, s: Shape) {
+        if let Some(list) = &mut self.shapes {
+            list.push(s);
+        }
+    }
+
     fn set(&self, c: Rgba) {
         unsafe { self.brush.SetColor(&d2d_color(c)) }
     }
@@ -136,8 +163,8 @@ impl Painter<'_> {
             return Some(f.clone());
         }
         let family = match fam {
-            Family::Text => w!("Segoe UI Variable Text"),
-            Family::Icon => w!("Segoe Fluent Icons"),
+            Family::Text => fonts::text(self.dwrite),
+            Family::Icon => fonts::icons(self.dwrite),
             Family::Mono => w!("Consolas"),
         };
         unsafe {
@@ -174,6 +201,7 @@ impl Painter<'_> {
     }
 
     pub fn round_rect(&mut self, r: RectF, radius: f32, c: Rgba) {
+        self.note(Shape { rect: r, radius, meant: false });
         self.set(c);
         let rr = D2D1_ROUNDED_RECT { rect: d2d_rect(r), radiusX: radius, radiusY: radius };
         unsafe { self.ctx.FillRoundedRectangle(&rr, &self.brush) }
@@ -205,6 +233,7 @@ impl Painter<'_> {
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, c: Rgba) {
+        self.note(Shape { rect: RectF { x: cx - radius, y: cy - radius, w: 2.0 * radius, h: 2.0 * radius }, radius, meant: false });
         self.set(c);
         let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: radius, radiusY: radius };
         unsafe { self.ctx.FillEllipse(&e, &self.brush) }
@@ -249,8 +278,9 @@ impl Painter<'_> {
         unsafe { self.ctx.DrawTextLayout(Vector2 { x, y }, lines, &self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
 
-    /// A Segoe Fluent Icons glyph centred in `r`.
+    /// A system icon centred in `r`.
     pub fn icon(&mut self, glyph: char, r: RectF, size: f32, c: Rgba) {
+        let glyph = fonts::icon_glyph(self.dwrite, glyph);
         let mut buf = [0u8; 4];
         self.draw_string(glyph.encode_utf8(&mut buf), r, size, 400, Family::Icon, Align::Center, true, c);
     }
@@ -518,7 +548,7 @@ pub mod shot {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
             let (theme, cache) = (Theme::default(), TextCache::default());
             let brush = ctx.CreateSolidColorBrush(&d2d_color(theme.text), None).unwrap();
-            f(&mut Painter { ctx: ctx.clone(), theme: &theme, dwrite: &dwrite, cache: &cache, brush });
+            f(&mut Painter { ctx: ctx.clone(), theme: &theme, dwrite: &dwrite, cache: &cache, brush, shapes: None });
             ctx.EndDraw(None, None).unwrap();
             read.CopyFromBitmap(None, &target, None).unwrap();
             let map = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
@@ -556,7 +586,7 @@ pub mod shot {
         clear(name, w as u32, 260, |p| {
             let mut hits = Vec::new();
             let full = RectF { x: 0.0, y: 0.0, w, h: 260.0 };
-            let area = crate::ui::tabs::draw_tabs(p, full, &order, id, &mut hits);
+            let area = crate::ui::tabs::draw_tabs(p, full, &order, id, None, &mut hits);
             f(p, area, &mut hits);
         });
     }

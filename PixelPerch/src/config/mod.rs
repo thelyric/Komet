@@ -4,6 +4,7 @@
 //! an empty file means "all defaults". Unknown keys are errors so typos are
 //! reported instead of silently ignored.
 
+pub mod accent;
 pub mod watch;
 
 use std::collections::BTreeMap;
@@ -73,6 +74,9 @@ pub enum Idle {
     Line,
     /// The empty pill.
     Pill,
+    /// Nothing at all, over maximised windows too: no part of the screen
+    /// stays lit (OLED, #136). The pointer at the top still opens it.
+    Hidden,
 }
 
 /// What the collapsed island does when a maximized window is under it.
@@ -117,11 +121,14 @@ pub struct General {
     /// `zh-CN`, `es`, `fr`, `de`, `hi`, `ja`, `ko`, `ru`, `vi`, `tr`. Anything else
     /// follows Windows too.
     pub language: String,
+    /// Themes that don't choose an accent of their own use Windows' accent
+    /// colour, and follow it when it changes. Off: the usual cyan.
+    pub windows_accent: bool,
 }
 
 impl Default for General {
     fn default() -> Self {
-        Self { start_with_windows: true, updates: true, show_tray_icon: true, follow: FollowMode::Follow, fixed_monitor: None, language: crate::i18n::SYSTEM.to_string() }
+        Self { start_with_windows: true, updates: true, show_tray_icon: true, follow: FollowMode::Follow, fixed_monitor: None, language: crate::i18n::SYSTEM.to_string(), windows_accent: false }
     }
 }
 
@@ -139,6 +146,8 @@ pub struct IslandCfg {
     /// Gap from the top edge; ignored when `shape = "hanging"`.
     pub top_offset: f32,
     pub collapse_delay_ms: u32,
+    /// From the start of closing until closed content starts to fade in.
+    pub closed_content_delay_ms: u32,
     /// How long the pointer must rest on the closed island before it opens.
     pub hover_delay_ms: u32,
     pub hide_in_fullscreen: bool,
@@ -149,6 +158,9 @@ pub struct IslandCfg {
     /// The closed island in its theme's colour, solid: what is behind it
     /// doesn't show through (the music's colour still does).
     pub solid: bool,
+    /// How solid the island and the dock are, in percent, whatever the theme
+    /// says (#150). Not there: as the theme has it.
+    pub opacity: Option<f32>,
     /// The closed island stays a thin line while music plays too.
     pub music_line: bool,
     /// While music plays, the closed island is wider and shows the song's
@@ -171,6 +183,7 @@ impl Default for IslandCfg {
             radius_expanded: 28.0,
             top_offset: 8.0,
             collapse_delay_ms: 350,
+            closed_content_delay_ms: 100,
             hover_delay_ms: 250,
             hide_in_fullscreen: true,
             dodge: Dodge::Slim,
@@ -178,12 +191,15 @@ impl Default for IslandCfg {
             slim_w: 120.0,
             slim_h: 6.0,
             solid: false,
+            opacity: None,
             music_line: false,
             music_title: false,
             reserve: false,
         }
     }
 }
+
+pub const MAX_CLOSED_CONTENT_DELAY_MS: u32 = 3000;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -193,6 +209,9 @@ pub struct Theme {
     pub text: Rgba,
     pub subtext: Rgba,
     pub accent: Rgba,
+    /// The user chose how solid it is: used as it is, even without a blur.
+    #[serde(skip)]
+    pub chosen: bool,
 }
 
 const ACCENT: Rgba = Rgba(0x2B, 0xE4, 0xEA, 0xFF);
@@ -210,7 +229,26 @@ impl Default for Theme {
             text: WHITE,
             subtext: WHITE_DIM,
             accent: ACCENT,
+            chosen: false,
         }
+    }
+}
+
+/// The least of `[island] opacity`: below it words get hard to read.
+pub const OPACITY_MIN: f32 = 20.0;
+
+impl Theme {
+    /// How solid it is, in percent.
+    pub fn opacity(&self) -> f32 {
+        (f32::from(self.tint.3) / 2.55).round()
+    }
+
+    /// The same colours, `percent` solid: all of it is one plain colour, less
+    /// is glass, also for a theme that was plain.
+    fn with_opacity(&self, percent: f32) -> Theme {
+        let a = (percent.clamp(OPACITY_MIN, 100.0) * 2.55).round() as u8;
+        let backdrop = if a == 0xFF { Backdrop::Solid } else { Backdrop::Glass };
+        Theme { backdrop, tint: Rgba(self.tint.0, self.tint.1, self.tint.2, a), chosen: true, ..self.clone() }
     }
 }
 
@@ -272,6 +310,7 @@ fn builtin_themes() -> [(&'static str, Theme); 11] {
                 text: INK,
                 subtext: INK_DIM,
                 accent: ACCENT,
+                chosen: false,
             },
         ),
         ("ocean", glass((0x0B, 0x25, 0x3B), Rgba(0x66, 0xCC, 0xFF, 0xFF))),
@@ -290,13 +329,19 @@ pub struct PopupsCfg {
     pub caps_lock: bool,
     pub brightness: bool,
     pub bluetooth: bool,
+    /// A Bluetooth device went away (#74). Off at first: devices leave on
+    /// every sleep.
+    pub bluetooth_gone: bool,
     pub notifications: bool,
+    /// A Wi-Fi network joined or left (#74). Off at first: waking from sleep
+    /// leaves and joins it again.
+    pub wifi: bool,
     pub duration_ms: u32,
 }
 
 impl Default for PopupsCfg {
     fn default() -> Self {
-        Self { volume: true, mic: true, caps_lock: true, brightness: true, bluetooth: true, notifications: true, duration_ms: 1500 }
+        Self { volume: true, mic: true, caps_lock: true, brightness: true, bluetooth: true, bluetooth_gone: false, notifications: true, wifi: false, duration_ms: 1500 }
     }
 }
 
@@ -313,6 +358,8 @@ pub struct MusicCfg {
     pub player: String,
     /// The buttons under the record show only the app icons, no names.
     pub icons_only: bool,
+    /// The time between the cover and the bars on the closed island (#57).
+    pub clock: bool,
 }
 
 /// The AI tab (#27): which of the well-known assistants it shows, and the
@@ -382,7 +429,7 @@ impl Default for NotificationsCfg {
     }
 }
 
-/// Which monitors get a taskbar.
+/// Which monitors get a taskbar (or its tray icons).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BarMonitors {
@@ -535,6 +582,8 @@ pub struct TaskbarCfg {
     /// When it hides, with `autohide` on.
     pub hide: BarHide,
     pub apps: BarApps,
+    /// Which screens show the tray icons and "^" button (#112).
+    pub tray: BarMonitors,
     /// Unread notifications counted on the app icons.
     pub badges: bool,
     /// Icons grow under the pointer.
@@ -599,6 +648,7 @@ impl Default for TaskbarCfg {
             under: false,
             hide: BarHide::Maximized,
             apps: BarApps::All,
+            tray: BarMonitors::Primary,
             badges: true,
             zoom: true,
             speed: BarSpeed::Normal,
@@ -697,23 +747,6 @@ pub struct WidgetsCfg {
     pub units: TempUnit,
 }
 
-/// Komet, the Start menu PixelPerch can run (see `komet`): a program of its
-/// own, in its own window, with the Start button opening it.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KometCfg {
-    /// Started with PixelPerch, and opened by the dock's Start button.
-    pub enabled: bool,
-    /// Its program; empty means `komet.exe` beside PixelPerch.
-    pub path: String,
-}
-
-impl Default for KometCfg {
-    fn default() -> Self {
-        Self { enabled: false, path: String::new() }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct WallpapersCfg {
@@ -795,7 +828,7 @@ pub struct Config {
     pub preview: PreviewCfg,
     pub screenshots: ScreenshotsCfg,
     pub ai: AiCfg,
-    pub komet: KometCfg,
+    pub komet: crate::komet::data::Options,
 }
 
 impl Default for Config {
@@ -820,7 +853,7 @@ impl Default for Config {
             preview: PreviewCfg::default(),
             screenshots: ScreenshotsCfg::default(),
             ai: AiCfg::default(),
-            komet: KometCfg::default(),
+            komet: crate::komet::data::Options::default(),
         };
         c.add_builtin_themes();
         c
@@ -885,7 +918,12 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         line: e.span().map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1),
         message: e.message().to_string(),
     })?;
+    cfg.island.closed_content_delay_ms = cfg.island.closed_content_delay_ms.min(MAX_CLOSED_CONTENT_DELAY_MS);
     cfg.add_builtin_themes();
+    accent::apply(&mut cfg, text);
+    if let Some(percent) = cfg.island.opacity {
+        cfg.themes = cfg.themes.iter().map(|(name, t)| (name.clone(), t.with_opacity(percent))).collect();
+    }
     cfg.add_later_panels();
     Ok(cfg)
 }
@@ -922,6 +960,20 @@ impl ConfigHolder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_opacity_goes_for_every_theme_and_keeps_its_colours() {
+        let plain = parse("theme = \"black\"").unwrap();
+        assert_eq!((plain.active_theme().opacity(), plain.active_theme().chosen), (100.0, false));
+        let c = parse("theme = \"black\"\n[island]\nopacity = 60").unwrap();
+        // A plain theme becomes see-through; its colour stays.
+        assert_eq!((c.active_theme().backdrop, c.active_theme().tint), (Backdrop::Glass, Rgba(0, 0, 0, 153)));
+        assert!(c.themes.values().all(|t| t.opacity() == 60.0 && t.chosen));
+        // All of it: one plain colour, with nothing to blur behind it.
+        assert_eq!(parse("[island]\nopacity = 100").unwrap().active_theme().backdrop, Backdrop::Solid);
+        // Never so little that the words can't be read.
+        assert_eq!(parse("[island]\nopacity = 0").unwrap().active_theme().opacity(), OPACITY_MIN);
+    }
 
     #[test]
     fn taskbar_defaults_off_48_all_monitors_not_imported() {
@@ -974,6 +1026,23 @@ mod tests {
         let c = parse("[taskbar]\nlanguage = false\nstart_logo = \"windows\"\n").unwrap();
         assert!(!c.taskbar.language);
         assert_eq!(c.taskbar.start_logo, StartLogo::Windows);
+    }
+
+    #[test]
+    fn wifi_popups_are_off_until_chosen() {
+        // Waking from sleep drops and finds the network again: two popups.
+        assert!(!PopupsCfg::default().wifi);
+        assert!(PopupsCfg::default().bluetooth);
+        // A device going away is new (#74): asked for, not given to everyone.
+        assert!(!PopupsCfg::default().bluetooth_gone);
+    }
+
+    #[test]
+    fn the_clock_beside_the_music_is_off_until_chosen() {
+        assert!(!MusicCfg::default().clock);
+        assert!(parse("[music]
+clock = true
+").unwrap().music.clock);
     }
 
     #[test]
@@ -1048,6 +1117,13 @@ speed = \"quick\"
     fn the_tray_icon_shows_until_it_is_turned_off() {
         assert!(parse("").unwrap().general.show_tray_icon);
         assert!(!parse("[general]\nshow_tray_icon = false\n").unwrap().general.show_tray_icon);
+    }
+
+    #[test]
+    fn taskbar_tray_defaults_to_primary_and_parses_all() {
+        assert_eq!(parse("").unwrap().taskbar.tray, BarMonitors::Primary);
+        assert_eq!(parse("[taskbar]\ntray = \"all\"\n").unwrap().taskbar.tray, BarMonitors::All);
+        assert_eq!(parse("[taskbar]\ntray = \"primary\"\n").unwrap().taskbar.tray, BarMonitors::Primary);
     }
 
     #[test]

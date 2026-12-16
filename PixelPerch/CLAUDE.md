@@ -1,7 +1,7 @@
 # PixelPerch: notes for coding agents and contributors
 
 A Dynamic-Island-style notch and a taskbar replacement ("the dock") for
-Windows 11. One Rust program of about 2 MB, no framework, no web view. The
+Windows 11. One Rust program of about 3 MB, no framework, no web view. The
 [README](README.md) says what it does for people; this file says how it works
 and what to watch out for. Keep it true: when you change something described
 here, change it here too.
@@ -9,7 +9,7 @@ here, change it here too.
 ## Commands
 
 ```powershell
-cargo test --quiet                      # all tests; about a second
+cargo test --quiet                      # all tests; about half a minute
 cargo build --release                   # 1 to 4 minutes (LTO)
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1    # build, then install to .\app and start
 python scripts\pictures.py              # draws docs\pictures again (needs Pillow)
@@ -78,8 +78,9 @@ comments and order stay.
 | `preview/` | Space on a file in Explorer |
 | `taskbar/` | the dock |
 | `settings/` | the Settings window |
+| `komet/` | the Komet launcher, hosted on the same UI thread, with its Shell and audio workers |
 | `setup/`, `update/` | installing, package identity, removing; updates |
-| `kept.rs`, `net.rs`, `log.rs`, `support.rs`, `autostart.rs`, `komet.rs` | small files in `data\`, web requests, debug output (never to disk), "this PC doesn't have that", starting with Windows, the Start menu |
+| `kept.rs`, `net.rs`, `log.rs`, `support.rs`, `autostart.rs` | small files in `data\`, web requests, debug output (never to disk), "this PC doesn't have that", starting with Windows |
 
 Every file starts with a `//!` comment saying what it is for. Read that first.
 
@@ -97,23 +98,49 @@ Every file starts with a `//!` comment saying what it is for. Read that first.
   watchdog (`--watchdog <pid>`, a second copy of the exe that waits for the
   first to end). Never change this order. Explorer shows its bar again whenever
   it likes, so a hook (`Keeper`) hides it at once; it must end before `restore`.
+  The dock also checks for a short time at startup and uses `TaskbarCreated`
+  from the overlay, which can receive it when PixelPerch is elevated.
 - **Calling a tucked dock** (`tuck.rs`, `hide.rs`): its window is then a strip of
   2 px, at the bottom along the whole edge. The time runs from the first touch,
   never from the last move.
+- **Komet over fullscreen** keeps the dock on its monitor out like Start and
+  Search. With the dock off, Explorer's bar is raised temporarily without
+  changing the user's auto-hide setting.
 - **Space for maximised windows** (`workarea.rs`): set without announcing it.
   Explorer puts its own value back whenever it hears of a change, and the two
   would argue for ever.
 - **Right-clicking the dock** (`buttons.rs`, `dock_lines`) also offers
   Settings, Pause notch, Restart and Quit, so the tray icon can be hidden
-  (`general.show_tray_icon`, on by default; its menu stays while shown). It
-  is visible whenever the dock is off, whatever the switch says: then it is
-  the only way to Settings and Quit.
+  (`general.show_tray_icon`, on by default). The island's menu and `--settings`
+  still give access to Settings. The dock adds PixelPerch's own icon directly
+  from the setting. Its separate Explorer registration retries briefly while
+  the shell is starting.
+- **Jump Lists** (`jumplist.rs`): read on demand when an app is right-clicked,
+  capped in file size (2 MB) and time (120 ms). Recent and Frequent items come
+  from `IApplicationDocumentLists` where Windows provides them; tasks, custom
+  categories and pinned items come from `.customDestinations-ms` and
+  `.automaticDestinations-ms`. Items launch through their shell link, PIDL or
+  activation manager, never raw command lines, and any missing or malformed file
+  is skipped so the rest of the menu stays usable. Tall menus drop lines from
+  the longest non-Tasks list first (Tasks last) to fit the screen
+  (`flyout::fit_jump_sections`).
 - **Tray icons** (`tray/`): our own `Shell_TrayWnd` window gets them first and
-  passes everything on to Windows' taskbar. Icons of programs run as
-  administrator never reach us, nor do those added while Windows' taskbar is in
-  front of ours (at sign-in, when everything starts at once); `held.rs` adopts
-  them. An adopted icon doesn't say where its clicks go, so until its app has
-  answered `ask_silent` it is "silent": a click opens its program instead.
+  passes everything on to Windows' taskbar. When PixelPerch is elevated, that
+  window accepts icon messages from regular apps and only sends callbacks to
+  regular apps and PixelPerch's own tray icon. `held.rs` adopts icons sent only
+  to Explorer, for example at sign-in while Windows' taskbar is still in front.
+  An adopted icon doesn't say where its clicks go, so until its app has
+  answered `ask_silent` it is "silent": a click restores an existing app window
+  when possible, or opens its program if there is no window to restore. The
+  hidden-icons flyout stays open when focus goes to the tray app's own menu.
+- **Space previews** (`preview/handler.rs`): pictures and text are drawn by
+  us; any other file goes to the preview handler Windows has for its kind
+  (the one Explorer's Alt+P pane uses), nothing named. Out of process only
+  (`CLSCTX_LOCAL_SERVER`, never loaded into ours), driven from a thread of its
+  own so a hung handler can't stop the island, and unloaded when the preview
+  closes. `cargo test live_preview_handlers -- --ignored --nocapture` opens a
+  file of each kind from Downloads, Documents… (`PREVIEW_ONLY=pdf`,
+  `PREVIEW_WAIT=15` for slow ones) and saves what was drawn in `.tmp/handlers`.
 - **Apps that leave the taskbar and come back** (`tray/host.rs`): an app that
   goes to the tray calls `ITaskbarList::DeleteTab`, and later `AddTab`. Windows
   finds the taskbar for that through the `TaskbandHWND` property of the first
@@ -127,43 +154,15 @@ Every file starts with a `//!` comment saying what it is for. Read that first.
 - **Pins** are imported from Windows once, then kept in the config.
 - `[taskbar] preview = true` draws the dock over Windows' taskbar without
   hiding it. Use that to look at changes.
+- **Icons on hover**: some apps ship another drawing for large sizes
+  (DBeaver). The zoom takes the largest size with the dock icon's outline,
+  else that icon made larger (`icons::zoom_pixels`); `audit_icon_sizes_match`
+  checks every pin and window.
 
 The island and dock must survive "minimise all" and "show desktop": while that
 happens, the desktop briefly looks like a fullscreen window, so both look again
 once the windows have settled (`window/foreground.rs`, `TIMER_SETTLE` in
 `app.rs`, `taskbar/tuck.rs`).
-
-## Komet, the Start menu
-
-`src/komet.rs`. The Start menu can be **Komet**, a launcher that is a program of
-its own (`..\Komet`, its own exe, window and settings, built separately). It is
-not linked in: PixelPerch starts `komet.exe` as a child, keeps the handle, and
-stops it when the option goes off or the app ends. `[komet] enabled` is the
-switch; `[komet] path` is its program, empty for the `komet.exe` beside
-PixelPerch. Settings' page is "Start menu".
-
-- **The Start button** opens Komet when the option is on (`click` in
-  `taskbar/mod.rs`), Windows' own menu when not. Komet hooks the Windows key
-  itself, so that opens it too.
-- **Two registered messages**, so no window handles are needed between the
-  processes: `PixelPerchKometOpen` (PixelPerch asks the running copy to show its
-  launcher; `WPARAM 1` toggles) and `PixelPerchKometTaskbar` (Komet says its
-  launcher opened). A start brings it up with `--open`.
-- **The dock comes out with it**: `winwatch::panel_of_exe` knows `komet.exe`, so
-  `tuck.rs::panel_here` keeps the docks out while Komet's launcher is in front,
-  exactly as with Windows' own Start and Search (`ShellPanel::Komet`).
-- Komet is a `WS_EX_TOOLWINDOW` window, so it never gets a dock button of its
-  own (`tasks::counts_as_task`).
-- Its own option `showTaskbar` in `launcher.ini` makes it send
-  `PixelPerchKometTaskbar` when it opens; without a dock running, Windows'
-  taskbar is already there and nothing has to be done.
-- **How it ships**: `build.rs` carries `..\Komet\dist\Komet.exe` (or the file
-  named in `PIXELPERCH_KOMET`) inside the exe; the setup writes it beside the
-  app (`setup/install.rs`, `beside`), `release.ps1` puts it in the portable
-  zip, and a copy run from anywhere else writes it itself on first use
-  (`komet::put_beside`). With none to carry, an empty stand-in keeps the
-  option off. The Store's copy carries none, as its own folder is read-only:
-  there `[komet] path` has to name one.
 
 ## Setup, identity, updates
 
@@ -177,17 +176,14 @@ There is **one exe with several jobs** (`src/setup/mod.rs`):
 | `--uninstall` | copies itself to the temp folder and continues there as `--uninstall-from <dir>` |
 | `--trust`, `--untrust` | as administrator: the certificate, nothing else |
 | `--settings`, `--watchdog <pid>` | opens Settings; see "The dock" |
+| `--komet`, `--komet-startup`, `--komet-after <pid>` | opens Komet, loads it at sign-in, or waits for the previous process during an administrator launch |
 | anything else | the app |
 
 Installing is per user: no administrator, an entry in `HKCU\...\Uninstall`, a
-Start menu shortcut, and the sign-in entry the app itself writes at its start.
-
-**Starting with Windows** (`autostart.rs`) writes two things, because one was
-not enough: the `Run` value, and a `.cmd` in the Startup folder that waits six
-seconds and then starts a `.lnk` beside it (`data\Startup`). Windows skips the
-`Run` value now and then, and runs it too early for the desktop at other times;
-whichever comes first, the other copy finds the app running and leaves
-(`--startup`). `apply` runs at every start, so a moved exe re-points both.
+Start menu shortcut, and the Run entry the app itself writes at its start.
+On the desktop build, the app requests administrator permission by default
+before it sets up the UI or replaces the taskbar. Komet's saved administrator
+switch controls that request.
 
 **Package identity** (`setup/identity.rs`). Reading notifications needs one. A
 small signed package (`package\pixelperch.msix`) with an "external location"
@@ -297,6 +293,23 @@ it.
   (`support.rs`).
 - Don't take code or layouts from other notch apps; several have licences that
   forbid it.
+- **Also declined:** progress bars on dock icons (#13), an app drawer, our own
+  Start or Search, one switch to hide all Windows banners (#24), and anything
+  built on undocumented Windows parts that break with updates.
+- **New popups start off** (Wi-Fi, a Bluetooth device going away): sleep and
+  wake would otherwise show them every time.
+- **Contributors' PRs are run locally and tried by the owner before merging.**
+  A Calculator tab (#77) and Tidy desktop (#52) stay open until users ask:
+  the tab row is full enough, and Windows and Search already cover sums.
+- **Declined in December 2026:** hover previews on the real desktop (Aero Peek,
+  #75), more dock shortcuts and a default tab (#105: they make it messy), a
+  Fences-style organiser (#106), Windows 10 (#111), and starting before
+  Windows' own startup list (#109: it needs administrator rights). Files in
+  `package\` that sign or pack never come from a pull request.
+  Also: a password for Notes (#125), a widget ecosystem (#126), dots for apps
+  with several windows (#129), a Task View button (#132), moving the island or
+  CPU and memory on it (#133), app folders (#134), Windows' own right-click menu
+  (#138) and lyrics from NetEase (#141).
 
 ## Style
 
@@ -373,8 +386,15 @@ When trying things in the running app on somebody's PC:
 
 ## Calendars by link
 
-`calendar/ics.rs` reads iCalendar files (repeats by the `rrule` crate; zones by
-chrono-tz, Outlook's Windows names through Windows' ICU); `calendar/feeds.rs`
+`calendar/ics.rs` reads iCalendar files. Repeats are worked out in
+`calendar/repeat.rs`, and time zones come from Windows' own ICU
+(`calendar/zone.rs`), Outlook's Windows names too. The `rrule` and `chrono-tz`
+crates did this until 1.2.10 and made the program 40% bigger; they are now in
+`[dev-dependencies]` only, where the tests compare our answers with theirs.
+Don't bring them back into the program. Rules with BYWEEKNO or BYHOUR, or more
+often than daily, are not worked out: such an event is shown once.
+A title is kept to 200 characters (`TITLE_MOST`) and drawn on up to about four
+lines (`Row::fit` in `calendar/panel.rs`). `calendar/feeds.rs`
 keeps the links sealed with DPAPI in `data\calendars.json`, fetches every 30
 minutes on its own thread and holds the events in memory only. The secret link
 is never logged or shown. Settings' page is `settings/calendars.rs`.
@@ -383,6 +403,35 @@ is never logged or shown. Settings' page is `settings/calendars.rs`.
 
 The owner's list of features is complete as of 1.1.3. They asked for no further
 suggestions: fix what is reported, and build something new only when asked.
+Since then, work follows GitHub issues: each fix is its own commit naming the
+issue, the issue is closed with "coming in the next update", and releases
+gather several days of fixes.
+
+Latest release: 1.3.0 (2026-12-16), the most stable one so far, and about 2.9 MB
+instead of 5.2. New in it, and where it is:
+
+- **Opacity** (`[island] opacity`, 20 to 100): `Theme::with_opacity`. One the
+  user chose skips the minimum `render::glass_tint` keeps when there is no blur.
+- **Windows accent colour** (`[general] windows_accent`): for themes without an
+  accent of their own; it follows when Windows' changes.
+- **Hidden closed island** (`[island] idle = "hidden"`).
+- **Drive cards** (`widgets/drives.rs`) open the drive in File Explorer.
+- **Smooth wheel and a thin scrollbar** in the island's lists.
+- **Tray icons on every screen** (`[taskbar] tray = "all"`), Jump Lists, and
+  previews through Windows' own handlers: see "The dock" above.
+- The island follows the pointer to another screen while a fullscreen app hides
+  it, and screens whose brightness can't be set are remembered, not asked again
+  at every start.
+
+Updates come about once a week. Open issues and pull requests are looked at
+every 7 days. A pull request does one thing and names its issue (`Fixes #123`).
+
+The setup and the portable copy on GitHub stay free. The Microsoft Store's copy
+is changing to a one-time 1.99 USD: the same app with the same features, so
+never build anything for only one of them.
+
+The wiki is a git repository of its own (`PixelPerch.wiki.git`, branch
+`master`); when the README or a decision changes, so does it.
 
 ## Not proven yet
 

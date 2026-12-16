@@ -16,13 +16,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DeregisterShellHookWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT,
     GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostMessageW,
-    IsIconic, RegisterShellHookWindow, RegisterWindowMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetWindowLongW, GWL_STYLE, IsIconic, IsZoomed, RegisterShellHookWindow, RegisterWindowMessageW, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, w};
 
-use super::tasks::{TaskWindow, WinFacts, counts_as_task};
+use super::tasks::{IGNORED_CLASSES, TaskWindow, WinFacts, counts_as_task};
 use crate::events::WM_APP_TASKS;
 use crate::layout::RectI;
 use crate::taskmgr::sys::exe_path;
@@ -162,13 +163,100 @@ pub fn task_handles() -> Vec<isize> {
     out
 }
 
-/// Brings a window forward, restoring it if minimised. The dock just took
+/// Whether the window is minimised.
+pub fn is_minimised(h: isize) -> bool {
+    unsafe { IsIconic(HWND(h as *mut _)).as_bool() }
+}
+
+/// Where Windows puts minimised windows.
+const PARKED_AT: i32 = -32000;
+
+/// Whether a window is where the minimised ones are without being minimised:
+/// Visual Studio can end up there maximised, out of every screen (#131).
+fn is_parked(hwnd: HWND) -> bool {
+    let mut r = RECT::default();
+    unsafe { !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() && parked_at(r.left, r.top) }
+}
+
+fn parked_at(left: i32, top: i32) -> bool {
+    left <= PARKED_AT && top <= PARKED_AT
+}
+
+pub(super) fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    pid
+}
+
+/// A real window to restore for an icon. The callback HWND can be a
+/// message-only window, so look at the top-level windows of its process.
+pub(super) fn tray_app_window(owner: HWND) -> Option<HWND> {
+    struct Pick {
+        owner: HWND,
+        pid: u32,
+        best: Option<(u8, HWND)>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let pick = unsafe { &mut *(lp.0 as *mut Pick) };
+        if window_pid(hwnd) != pick.pid || unsafe { GetWindowTextLengthW(hwnd) } == 0 {
+            return BOOL(1);
+        }
+        let f = facts(hwnd);
+        let caption = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+        if let Some(rank) = tray_window_rank(&f, hwnd == pick.owner, caption, unsafe { IsIconic(hwnd) }.as_bool())
+            && pick.best.is_none_or(|(old, _)| rank < old)
+        {
+            pick.best = Some((rank, hwnd));
+        }
+        BOOL(1)
+    }
+    let pid = window_pid(owner);
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let mut pick = Pick { owner, pid, best: None };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut pick as *mut Pick as isize)); }
+    pick.best.map(|(_, hwnd)| hwnd)
+}
+
+fn tray_window_rank(f: &WinFacts, owner: bool, caption: bool, minimized: bool) -> Option<u8> {
+    let auxiliary = (f.owned || f.tool) && !(owner && caption);
+    let hidden_helper = !f.visible && !caption;
+    if f.cloaked || f.no_activate || IGNORED_CLASSES.contains(&f.class.as_str())
+        || !f.app_window && (auxiliary || hidden_helper)
+    {
+        return None;
+    }
+    let state = if f.visible { u8::from(minimized) } else { 2 };
+    Some(state * 2 + u8::from(!owner))
+}
+
+pub(super) fn needs_tray_restore(hwnd: HWND) -> bool {
+    unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+}
+
+pub(super) fn open_tray_app(owner: HWND, exe: &str) {
+    if let Some(hwnd) = tray_app_window(owner) {
+        activate(hwnd.0 as isize);
+    } else if !exe.is_empty() {
+        crate::controls::system::open(exe);
+    }
+}
+
+/// Brings a window forward and restores it if needed. The dock just took
 /// the user's click, so Windows lets us set the foreground.
 pub fn activate(h: isize) {
     let hwnd = HWND(h as *mut _);
     unsafe {
-        if IsIconic(hwnd).as_bool() {
+        let parked = is_parked(hwnd);
+        if IsIconic(hwnd).as_bool() || parked {
+            let maximised = parked && IsZoomed(hwnd).as_bool();
             let _ = ShowWindow(hwnd, SW_RESTORE);
+            if maximised {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         if SetForegroundWindow(hwnd).as_bool() {
             return;
@@ -188,23 +276,14 @@ pub fn activate(h: isize) {
         if !done {
             SwitchToThisWindow(hwnd, true);
         }
-        // An app hidden with its own "_" a moment ago can be left minimised
-        // by either way, so the last word is a restore.
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-        }
     }
 }
 
-/// Start, Search and Komet, the panels that hold on to the foreground and
-/// keep the dock out with them.
+/// Start and Search, Windows' own panels that hold on to the foreground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellPanel {
     Start,
     Search,
-    /// The Start menu PixelPerch runs (`crate::komet`).
-    Komet,
 }
 
 /// The panel a program path belongs to.
@@ -213,7 +292,6 @@ fn panel_of_exe(path: &str) -> Option<ShellPanel> {
     match name.as_str() {
         "startmenuexperiencehost.exe" => Some(ShellPanel::Start),
         "searchhost.exe" => Some(ShellPanel::Search),
-        "komet.exe" => Some(ShellPanel::Komet),
         _ => None,
     }
 }
@@ -234,6 +312,18 @@ pub fn shell_panel_in_front() -> Option<ShellPanel> {
 /// clear when it comes to the front (`lift_search`).
 pub fn open_search() {
     crate::controls::system::send_keys(&[VK_LWIN.0, u16::from(b'S')]);
+}
+
+pub fn search_is_open() -> bool {
+    shell_panel_in_front() == Some(ShellPanel::Search)
+}
+
+/// Closes Search, if the press on its button hasn't already (#132). Escape
+/// goes to it alone: nothing else is in front.
+pub fn close_search() {
+    if search_is_open() {
+        crate::controls::system::send_keys(&[VK_ESCAPE.0]);
+    }
 }
 
 /// Moves Search, when it is in front, to `spot` (its new top-left, physical
@@ -272,12 +362,6 @@ pub fn minimize(h: isize) {
     unsafe {
         let _ = ShowWindow(HWND(h as *mut _), SW_MINIMIZE);
     }
-}
-
-/// Whether the window is minimised: hidden with its own "_", or with the
-/// dock's.
-pub fn is_minimized(h: isize) -> bool {
-    unsafe { IsIconic(HWND(h as *mut _)) }.as_bool()
 }
 
 /// Asks a window to close, as its own close button would.
@@ -343,7 +427,47 @@ pub fn stop(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_restore_finds_a_hidden_app_window_even_when_removed_from_the_taskbar() {
+        let hidden = WinFacts { deleted: true, ..WinFacts::default() };
+        assert!(tray_window_rank(&hidden, false, true, false).is_some());
+        assert!(tray_window_rank(&hidden, false, false, false).is_none());
+        let cloaked = WinFacts { cloaked: true, ..hidden };
+        assert!(tray_window_rank(&cloaked, true, true, false).is_none());
+    }
+
+    #[test]
+    fn tray_restore_prefers_the_minimised_app_to_its_hidden_dialog() {
+        let minimized = WinFacts { visible: true, ..WinFacts::default() };
+        let dialog = WinFacts::default();
+        assert!(tray_window_rank(&minimized, false, true, true).unwrap() < tray_window_rank(&dialog, true, true, false).unwrap());
+    }
     use crate::taskbar::tasks::TaskList;
+
+    #[test]
+    fn only_a_window_where_minimised_ones_go_is_parked() {
+        assert!(parked_at(-32000, -32000));
+        // Maximised on this screen, and on ones left of and above it.
+        assert!(!parked_at(-8, -8) && !parked_at(-1928, -56) && !parked_at(-32000, 0));
+    }
+
+    /// A maximised window of ours put off-screen comes back maximised.
+    #[test]
+    #[ignore = "opens a window for a moment"]
+    fn live_a_parked_window_comes_back() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+        unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("PixelPerch test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE, 100, 100, 400, 300, None, None, None, None).unwrap();
+            let _ = ShowWindow(h, SW_MAXIMIZE);
+            let _ = SetWindowPos(h, None, PARKED_AT, PARKED_AT, 160, 28, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(is_parked(h) && IsZoomed(h).as_bool(), "set up as reported");
+            activate(h.0 as isize);
+            let (parked, zoomed) = (is_parked(h), IsZoomed(h).as_bool());
+            let _ = DestroyWindow(h);
+            assert!(!parked && zoomed, "parked {parked}, maximised {zoomed}");
+        }
+    }
 
     /// Live check on this PC (run with --ignored): counts only, never titles
     /// or program names.

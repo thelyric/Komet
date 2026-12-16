@@ -80,7 +80,7 @@ pub struct Hiding {
     /// Brought out over the window by the pointer.
     called: bool,
     away: u32,
-    /// Start or Search is open: the dock is out with it, as Windows' own
+    /// A launcher panel is open: the dock is out with it, as Windows' own
     /// taskbar is, even over a game.
     panel: bool,
 }
@@ -113,7 +113,7 @@ impl Hiding {
         Hiding { cover, called: cover == Cover::Window && busy, away: 0, ..self }
     }
 
-    /// Start or Search opened or closed. Closing it with the pointer on the
+    /// Start, Search or Komet opened or closed. Closing it with the pointer on the
     /// dock (`busy`) leaves the dock out over a window until the pointer goes.
     pub fn set_panel(self, open: bool, busy: bool) -> Hiding {
         if open == self.panel {

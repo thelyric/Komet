@@ -14,6 +14,19 @@
 
 ### [⬇ Download PixelPerch-Setup.exe](https://github.com/Rover1218/PixelPerch/releases/latest/download/PixelPerch-Setup.exe)
 
+> **PixelPerch 1.3.0 is the most stable version so far**, and the smallest in a
+> while: about 3 MB. If you have an older one, please update.
+>
+> **Free here on GitHub, forever.** The Microsoft Store version is changing to
+> a one-time price of **1.99 USD**. It is the same app with the same features
+> and the same updates. The price is for the convenience: Microsoft checks
+> and signs it, so Windows shows no warning, and the Store updates it for you.
+>
+> **Updates about once a week.** Open issues and pull requests are looked at
+> every 7 days, and if something needs fixing, a new version follows. The
+> [latest release](https://github.com/Rover1218/PixelPerch/releases/latest) is
+> always the main, stable one.
+
 ![The island opens with music, a reminder is typed, a file is dropped on the shelf, and the pointer goes along the dock](docs/pictures/film.webp)
 
 </div>
@@ -22,34 +35,35 @@ PixelPerch sits at the top of your screen as a small pill with the time. Point
 at it and it opens: music, search, clipboard history, notes, reminders, quick
 settings and more. If you like, it also replaces the taskbar with a glass dock.
 
-- **Light.** The download is a few MB, Start menu included. It usually takes 15
-  to 40 MB of memory and next to no processor time.
+- **Light.** The download is about 3 MB. It usually takes 15 to 40 MB of memory
+  and next to no processor time.
 - **Private.** No account and no tracking. What it keeps stays in one folder on
   your PC.
 - **Out of the way.** It hides for games and fullscreen videos, and shrinks to
-  a thin line over maximised windows.
+  a thin line over maximised windows. It can also hide completely until you
+  point at it, which is good for OLED screens.
 
 ![The closed island](docs/pictures/closed.png)
 
 ## Contents
 
 [Install](#install) · [The island](#the-island) · [The dock](#the-dock) ·
-[File preview](#file-preview) · [Start menu](#start-menu) · [Updates](#updates) · [Uninstall](#uninstall) ·
+[File preview](#file-preview) · [Komet](#komet) · [Updates](#updates) · [Uninstall](#uninstall) ·
 [What goes online](#what-goes-online) · [Your data](#your-data) ·
-[Questions](#questions) · [Build it yourself](#build-it-yourself) · [Licence](#licence)
+[Questions](#questions) · [Build it yourself](#build-it-yourself) · [Contributing](#contributing) · [Licence](#licence)
 
 ## Install
 
-You need Windows 11. There are two ways, and both are free. Pick one, not both:
+You need Windows 11. There are two ways. Pick one, not both:
 only one copy runs at a time, and each has its own settings.
 
-### From the Microsoft Store
+### From the Microsoft Store (changing to 1.99 USD)
 
 Open [PixelPerch in the Microsoft Store](https://apps.microsoft.com/detail/9P2959VB9726)
 and click **Get** or **Install**. Windows shows no warning, and the Store keeps
 it up to date.
 
-### With the setup file
+### With the setup file (free)
 
 1. Download
    [PixelPerch-Setup.exe](https://github.com/Rover1218/PixelPerch/releases/latest/download/PixelPerch-Setup.exe)
@@ -81,28 +95,50 @@ nothing else can be signed with it. Uninstalling takes both away again.
 On PCs with **Smart App Control** switched on, Windows may block the setup
 altogether, as it does with most small unsigned apps.
 
+### Portable, without installing
+
+Download
+[PixelPerch-portable-x64.zip](https://github.com/Rover1218/PixelPerch/releases/latest/download/PixelPerch-portable-x64.zip),
+unzip it anywhere and open `pixelperch.exe` inside. It is the same app: its
+settings stay in a `data` folder beside it, and updates replace it where it is.
+
 ## The island
 
 Point at the pill to open it. Right-click PixelPerch's icon near the clock for
-Settings. Every tab can be switched on or off there.
+Settings. Every tab can be switched on or off there. PixelPerch speaks 11
+languages: English, Deutsch, Español, Français, हिन्दी, 日本語, 한국어, Português
+(Brasil), Русский, Türkçe, Tiếng Việt and 简体中文. It follows Windows, or pick one
+in **Settings, General**. **Settings → Behaviour → Closed content delay**
+controls when the clock and other closed content starts to return as the island
+shrinks. The default is 100 ms.
 
 | | |
 |---|---|
-| **Music**: whatever plays on your PC, with a seek bar, volume and, if you like, synced lyrics.<br>![Music](docs/pictures/music.png) | **Search** (Alt+Space): apps, settings and files. With nothing typed, the last 10 things you opened.<br>![Search](docs/pictures/search.png) |
+| **Music**: whatever plays on your PC, with a seek bar, volume and, if you like, synced lyrics. The closed island can show the time beside the music.<br>![Music](docs/pictures/music.png) | **Search** (Alt+Space): apps, settings and files. With nothing typed, the last 10 things you opened.<br>![Search](docs/pictures/search.png) |
 | **AI**: ChatGPT, Claude, Gemini and others, one click away in your browser.<br>![AI](docs/pictures/ai.png) | **Calendar**: the month, and reminders. Write "call mum 6pm", and the island tells you then.<br>![Calendar](docs/pictures/calendar.png) |
 | **Notes**: write something down. It is saved by itself.<br>![Notes](docs/pictures/notes.png) | **File shelf**: drop files on the island, go to another folder or app, and drag them out again.<br>![File shelf](docs/pictures/shelf.png) |
 | **Widgets**: weather, your drives and a timer.<br>![Widgets](docs/pictures/widgets.png) | **Wallpapers**: sections such as Calm, Nature and Space, cut to your screen. "Daily" brings a new one every day.<br>![Wallpapers](docs/pictures/wallpapers.png) |
 | **Tools**: screenshots, and files into other formats.<br>![Tools](docs/pictures/tools.png) | **Task Manager**: what your PC is doing, and an ✕ to end an app.<br>![Task Manager](docs/pictures/taskmgr.png) |
 | **Screen time**: how long you used each app, today and in the last 7 days.<br>![Screen time](docs/pictures/screentime.png) | **Clipboard**: what you copied, to paste, pin, search or drag out.<br>![Clipboard](docs/pictures/clipboard.png) |
-| **Notifications**: the same ones as in Windows' notification centre.<br>![Notifications](docs/pictures/notifications.png) | **Quick Controls**: volume, brightness, Wi-Fi, Bluetooth, night light and more.<br>![Quick Controls](docs/pictures/controls.png) |
+| **Notifications**: the same ones as in Windows' notification centre. A small count on the closed island says how many are new; click one to open its app, or swipe it aside.<br>![Notifications](docs/pictures/notifications.png) | **Quick Controls**: volume, brightness, Wi-Fi, Bluetooth, night light and more.<br>![Quick Controls](docs/pictures/controls.png) |
 
 **Todo**: tasks to tick off. Write "pay rent friday" and it gets that day; overdue ones turn red, and done ones fold away under "3 done".
 
 **Popups**: volume, brightness, microphone, Caps Lock, Bluetooth devices,
-reminders and new notifications show in the island for a moment.
+reminders and new notifications show in the island for a moment. A Wi-Fi
+network joined or left, and a Bluetooth device going away, can too: both are
+off at first, in **Settings, Popups**.
 
 **Colours**: in **Settings, Appearance** there are several sets. "Wallpaper"
-takes its colour from your desktop picture and changes with it.
+takes its colour from your desktop picture and changes with it. **Windows accent
+colour** uses the one you picked in Windows, and **Opacity** sets how much of
+what is behind shows through the island and the dock.
+
+**When nothing is playing**, the closed island can show a clock, a thin line, an
+empty pill, or nothing at all until you point at it (**Hidden**, good for OLED
+screens). That is in **Settings** too.
+
+**Drives** in Widgets open in File Explorer with a click.
 
 *The pictures are drawn by the app itself with made-up content.*
 
@@ -190,15 +226,19 @@ Off at first. Switch it on in **Settings, Taskbar**, and it takes the place of
 Windows' taskbar:
 
 - your pinned apps, running apps, and live previews of their windows
-- tray icons, battery, microphone, and a clock if you want one
+- tray icons (on the main screen or on every one), battery, microphone, and a
+  clock if you want one
 - unread notifications counted on the apps
 - at the bottom, top, left or right, on one screen or all
 - hanging from the edge like the island, or floating
 - hidden while a window is maximised, always, or never
 
-Drag apps to reorder them. Drop a file on an app to open it there. To get
+Drag apps to reorder them. Drop a file on an app to open it there.
+Right-click the Start button for Windows' quick links menu (as Win+X), and an
+app for its Jump List (recent items and tasks), plus **End task** when it is on in Windows' settings. To get
 Windows' own taskbar back, right-click the dock or PixelPerch's tray icon.
-Right-clicking the dock also gives Settings, Pause notch, Restart and Quit,
+Right-clicking the dock also gives Windows' Task Manager, Settings, Pause
+notch, Restart and Quit,
 so the tray icon can be switched off in **Settings, General** while the dock
 is on; with the dock off the icon stays, since it is then the way to Settings
 and Quit. If PixelPerch
@@ -207,22 +247,37 @@ ever stops unexpectedly, Windows' taskbar comes back by itself.
 ## File preview
 
 Select a file in Explorer or on the desktop and press **Space**. The arrow keys
-go on to the next file; Space or Esc closes it.
+go on to the next file; Space or Esc closes it. Pictures and text always work;
+other files, such as PDF and Office ones, work when Windows has a preview for
+them.
 
-## Start menu
+## Komet
 
-PixelPerch can use [Komet](../Komet) as its Start menu: a keyboard-first
-launcher with its own window, its own search and its own settings. The setup
-already puts `komet.exe` beside `PixelPerch.exe` (the portable copy has it too),
-so you only switch it on in **Settings, Start menu**. Then the dock's Start
-button and the Windows key open Komet instead of Windows' menu, and the dock
-comes out with it. Komet's look, its themes and its own settings are untouched.
+Open **Komet** from the PixelPerch tray, island or dock context menu. Search
+for apps, portable programs, Windows Settings and Control Panel actions.
+Use the arrow keys and **Enter** to launch a result, or use an app's chevron
+for its file location, administrator launch and uninstall actions. Komet also
+has an app volume mixer and controls for locking, restarting and shutting down.
 
-If you have a `komet.exe` of your own somewhere else, name it in `[komet] path`
-of `config.toml`. The copy from the Microsoft Store carries none, as its own
-folder is read-only: there the path is needed.
+**Settings → Komet** has the launcher language, global shortcut, Start button
+replacement, portable app folders, appearance and startup settings. The global
+shortcut starts off. Enable it to use **Win** or a chord of your choice. Use
+**Replace Start** to keep Win and Start replacement alongside a chord.
+Two quick Win taps open Komet, including while it is still preparing to draw.
+The desktop build requests administrator permission from Windows by default.
+The administrator switch in Settings controls this for future launches. Turning
+it on from a regular session restarts PixelPerch and reopens Settings.
+Over a fullscreen app, Komet also shows the active taskbar until the launcher
+closes.
+
+Komet runs inside `pixelperch.exe`. On first use, PixelPerch copies any
+existing Nexo launcher preferences and launch history into its own data folder.
 
 ## Updates
+
+A new version comes about once a week, when there is something to fix or add.
+It is the same for both; the Store's can be a few days later, because
+Microsoft checks each one first.
 
 **From the Microsoft Store:** the Store updates it.
 
@@ -270,6 +325,7 @@ the Store has a folder of its own, which **Settings, Data & about** opens.
 | Screenshots, until you delete them | `screenshots\` |
 | Wallpapers you picked, and a copy of your own one | `wallpapers\` |
 | The last things opened from Search | `search.json` |
+| Komet appearance, launch counts and local app cache | `komet\\` |
 | Notes | `notes.json` |
 | Reminders, until a week after their time | `reminders.json` |
 | The links of the calendars you follow, always encrypted (their events are not kept) | `calendars.json` |
@@ -314,9 +370,23 @@ cargo build --release
 it is the setup. How the code is put together and how releases are made is in
 [CLAUDE.md](CLAUDE.md), for people as well as for coding agents.
 
+## Contributing
+
+Want to help? Thank you! Here is how it works:
+
+1. Pick an [open issue](https://github.com/Rover1218/PixelPerch/issues), or
+   open one first if yours isn't there.
+2. Open a pull request that names it (`Fixes #123`). It gets checked, tested
+   and merged if all is well.
+3. **Keep it small: one fix or one feature per pull request**, not 10 or 15
+   issues together. Small ones are checked and merged much sooner.
+4. Fill in the pull request template and follow
+   [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Licence
 
 [MIT](LICENSE). The logos in `res/brands` belong to their owners and are only
 used to point to their services; see
 [res/brands/LICENSE.txt](res/brands/LICENSE.txt). PixelPerch has nothing to do
-with Microsoft, Apple or any of the services it links to.
+with Microsoft, Apple or any of the services it links to. Komet includes code from
+the Nexo contributors under the [MIT licence](src/komet/LICENSE).

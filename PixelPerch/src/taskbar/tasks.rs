@@ -70,18 +70,33 @@ fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && a.to_lowercase() == b.to_lowercase()
 }
 
+/// The pin a window goes under: the one with its own app id, else the first
+/// of its program. Two profiles of a browser share the program.
+fn pin_of(w: &TaskWindow, pins: &[PinKeys]) -> Option<usize> {
+    let by_id = |p: &PinKeys| matches!((p.aumid.as_deref(), w.aumid.as_deref()), (Some(a), Some(b)) if same(a, b));
+    pins.iter().position(by_id).or_else(|| pins.iter().position(|p| matches_pin(w, p)))
+}
+
 pub fn matches_pin(w: &TaskWindow, p: &PinKeys) -> bool {
     let by_id = matches!((p.aumid.as_deref(), w.aumid.as_deref()), (Some(a), Some(b)) if same(a, b));
     // A browser's installed web app runs from the browser's program but is
     // an app of its own (#54): only its id joins it to a pin.
     let web_app = w.aumid.as_deref().is_some_and(is_web_app);
-    by_id || (!web_app && p.exe.as_deref().is_some_and(|e| same_program(e, &w.exe)))
+    // A pin of one browser profile isn't another profile's (#128).
+    let other_profile = p.aumid.as_deref().is_some_and(is_profile) && w.aumid.is_some();
+    by_id || (!web_app && !other_profile && p.exe.as_deref().is_some_and(|e| same_program(e, &w.exe)))
 }
 
 /// A website installed as an app from Chrome, Edge or another Chromium
 /// browser: its id is the browser's with `_crx_` and the app's own id.
 pub fn is_web_app(aumid: &str) -> bool {
     aumid.contains("_crx_")
+}
+
+/// The id of one profile of a Chromium browser, other than its first: the
+/// browser's, then `.UserData.` and the profile's name.
+fn is_profile(aumid: &str) -> bool {
+    aumid.contains(".UserData.")
 }
 
 /// `<root>\app-<version>\<name>`, lowercased: an app that updates itself
@@ -95,11 +110,21 @@ fn versioned(exe: &str) -> Option<(String, String)> {
     (version.starts_with(|c: char| c.is_ascii_digit()) && !root.is_empty()).then(|| (root.to_string(), name.to_string()))
 }
 
+/// Whether `win` draws the windows of `pin`: `steamwebhelper.exe`, somewhere
+/// in the folder of `steam.exe` (#143). The whole name counts: the games
+/// in that folder are apps of their own.
+fn is_web_helper(pin: &str, win: &str) -> bool {
+    let (pin, win) = (pin.to_lowercase(), win.to_lowercase());
+    let Some((root, name)) = pin.rsplit_once('\\').and_then(|(root, file)| Some((root, file.strip_suffix(".exe")?))) else { return false };
+    let inside = win.strip_prefix(root).is_some_and(|rest| rest.starts_with('\\'));
+    inside && win.rsplit('\\').next().and_then(|f| f.strip_suffix("webhelper.exe")).is_some_and(|f| f == name)
+}
+
 /// Whether a pin's program `pin` is the window's program `win`: the same
-/// file, or the same self-updating app in another version folder, or its
+/// file, or the one that draws its windows, or the same self-updating app in another version folder, or its
 /// updater (what its shortcuts start).
 fn same_program(pin: &str, win: &str) -> bool {
-    if same(pin, win) {
+    if same(pin, win) || is_web_helper(pin, win) {
         return true;
     }
     let Some((root, name)) = versioned(win) else { return false };
@@ -289,7 +314,7 @@ impl TaskList {
             .map(|(i, p)| Group { key: pin_key(i, p), pin: Some(i), windows: Vec::new(), flashing: false })
             .collect();
         for w in &self.windows {
-            if let Some(i) = self.pins.iter().position(|p| matches_pin(w, p)) {
+            if let Some(i) = pin_of(w, &self.pins) {
                 groups[i].windows.push(w.hwnd);
                 continue;
             }
@@ -365,10 +390,13 @@ pub enum TaskClick {
     Choose,
 }
 
-pub fn click_action(g: &Group, active: Option<isize>) -> TaskClick {
+/// `minimised` asks Windows: a window can still be marked active after it
+/// minimised itself (a fullscreen game losing focus does), and must then come
+/// back rather than be minimised again.
+pub fn click_action(g: &Group, active: Option<isize>, minimised: impl Fn(isize) -> bool) -> TaskClick {
     match g.windows.as_slice() {
         [] => TaskClick::Launch,
-        [only] if Some(*only) == active => TaskClick::Minimize(*only),
+        [only] if Some(*only) == active && !minimised(*only) => TaskClick::Minimize(*only),
         [only] => TaskClick::Activate(*only),
         _ => TaskClick::Choose,
     }
@@ -420,6 +448,19 @@ mod tests {
     }
 
     #[test]
+    fn steams_windows_join_steams_pin_and_its_games_do_not() {
+        let pin = r"C:\Program Files (x86)\Steam\steam.exe";
+        assert!(same_program(pin, r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe"));
+        assert!(same_program(&pin.to_uppercase(), r"c:\program files (x86)\steam\bin\cef\cef.win7\steamwebhelper.exe"));
+        // A game in Steam's folder, whatever its name, is its own app.
+        assert!(!same_program(pin, r"C:\Program Files (x86)\Steam\steamapps\common\Game\game.exe"));
+        assert!(!same_program(pin, r"C:\Program Files (x86)\Steam\steamapps\common\SteamWorld\steamworld.exe"));
+        // Another program's helper, or one in a folder that only starts alike.
+        assert!(!same_program(pin, r"C:\Program Files (x86)\Steam\bin\otherwebhelper.exe"));
+        assert!(!same_program(pin, r"C:\Program Files (x86)\Steam2\bin\steamwebhelper.exe"));
+    }
+
+    #[test]
     fn a_web_app_gets_its_own_button_beside_its_browser_pin() {
         let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
         let pin = PinKeys { aumid: Some("Chrome".into()), exe: Some(chrome.into()) };
@@ -430,6 +471,26 @@ mod tests {
         assert!(!matches_pin(&w(3, edge, Some("MSEdge._crx_abcdefghijklmnop")), &pin_exe(edge)));
         assert!(matches_pin(&w(4, edge, None), &pin_exe(edge)));
         assert!(is_web_app("Chrome._crx_abc") && !is_web_app("Chrome"));
+    }
+
+    #[test]
+    fn each_pinned_browser_profile_has_its_own_windows() {
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let pin = |id: &str| PinKeys { aumid: Some(id.into()), exe: Some(edge.into()) };
+        let (main, work, home) = ("MSEdge", "MSEdge.UserData.Profile1", "MSEdge.UserData.Profile2");
+        let windows = |pins: Vec<PinKeys>| {
+            let mut t = TaskList::new();
+            t.set_pins(pins);
+            t.upsert(w(1, edge, Some(work)));
+            t.upsert(w(2, edge, Some(main)));
+            t.upsert(w(3, edge, Some(home)));
+            t.groups().iter().map(|g| (g.pin.is_some(), g.windows.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(windows(vec![pin(main), pin(work), pin(home)]), [(true, vec![2]), (true, vec![1]), (true, vec![3])]);
+        // One profile pinned: the others aren't its windows.
+        assert_eq!(windows(vec![pin(work)]), [(true, vec![1]), (false, vec![2]), (false, vec![3])]);
+        // Only the browser pinned: it takes them all, as before.
+        assert_eq!(windows(vec![pin(main)]), [(true, vec![1, 2, 3])]);
     }
 
     fn keys(t: &TaskList) -> Vec<String> {
@@ -638,10 +699,20 @@ mod tests {
     #[test]
     fn clicking_a_group_launches_activates_minimises_or_offers_a_choice() {
         let g = |w: Vec<isize>| Group { key: "k".into(), pin: Some(0), windows: w, flashing: false };
-        assert_eq!(click_action(&g(vec![]), None), TaskClick::Launch);
-        assert_eq!(click_action(&g(vec![5]), Some(9)), TaskClick::Activate(5));
-        assert_eq!(click_action(&g(vec![5]), Some(5)), TaskClick::Minimize(5));
-        assert_eq!(click_action(&g(vec![5, 6]), Some(5)), TaskClick::Choose);
+        let up = |_: isize| false;
+        assert_eq!(click_action(&g(vec![]), None, up), TaskClick::Launch);
+        assert_eq!(click_action(&g(vec![5]), Some(9), up), TaskClick::Activate(5));
+        assert_eq!(click_action(&g(vec![5]), Some(5), up), TaskClick::Minimize(5));
+        assert_eq!(click_action(&g(vec![5, 6]), Some(5), up), TaskClick::Choose);
+    }
+
+    #[test]
+    fn a_minimised_window_still_marked_active_is_restored_not_minimised() {
+        // A fullscreen game minimises itself when it loses focus, and the
+        // foreground may not move to another task window, so it stays marked
+        // active. Clicking its button must bring it back.
+        let g = Group { key: "k".into(), pin: None, windows: vec![5], flashing: false };
+        assert_eq!(click_action(&g, Some(5), |h| h == 5), TaskClick::Activate(5));
     }
 
     #[test]

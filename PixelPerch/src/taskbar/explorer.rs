@@ -9,11 +9,14 @@
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, FindWindowExW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, SW_HIDE, SW_SHOWNA, ShowWindow,
-    WINEVENT_OUTOFCONTEXT,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, FindWindowExW, GWL_EXSTYLE, GW_HWNDPREV,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
+    IsWindowVisible, OBJID_WINDOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_SHOWNA, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
@@ -126,6 +129,120 @@ pub fn explorer_main_tray() -> Option<HWND> {
     windows_of_class(w!("Shell_TrayWnd")).into_iter().next()
 }
 
+fn screen_of(hwnd: HWND) -> Option<RectI> {
+    crate::monitors::info_for(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }).map(|m| m.rect)
+}
+
+fn window_rect(hwnd: HWND) -> Option<RectI> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).ok()?; }
+    Some(RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+}
+
+fn topmost(hwnd: HWND) -> bool {
+    (unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0
+}
+
+/// Moves an auto-hidden bar just into its monitor without changing its size.
+fn on_screen(rect: RectI, screen: RectI) -> RectI {
+    let x = rect.left.clamp(screen.left, (screen.right - rect.width()).max(screen.left));
+    let y = rect.top.clamp(screen.top, (screen.bottom - rect.height()).max(screen.top));
+    RectI { left: x, top: y, right: x + rect.width(), bottom: y + rect.height() }
+}
+
+/// Explorer's bar temporarily shown above a fullscreen window with Komet.
+/// The user's auto-hide setting stays under Explorer's control.
+pub(super) struct RevealedTray {
+    pub hwnd: HWND,
+    pub requested_screen: RectI,
+    screen: RectI,
+    was_visible: bool,
+    was_topmost: bool,
+    above: Option<HWND>,
+    moved: Option<(RectI, RectI)>,
+    hook: HWINEVENTHOOK,
+}
+
+impl RevealedTray {
+    pub fn open(requested_screen: RectI) -> Option<Self> {
+        let hwnd = explorer_trays().into_iter().find(|h| screen_of(*h) == Some(requested_screen)).or_else(explorer_main_tray)?;
+        let screen = screen_of(hwnd)?;
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let mut tray = Self {
+            hwnd, requested_screen, screen,
+            was_visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            was_topmost: topmost(hwnd),
+            above: unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok(),
+            moved: None,
+            hook: HWINEVENTHOOK::default(),
+        };
+        tray.show(true);
+        if pid != 0 && thread != 0 {
+            tray.hook = unsafe { SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_tray_moved), pid, thread, WINEVENT_OUTOFCONTEXT) };
+        }
+        Some(tray)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)) }.as_bool() && is_tray_class(&winwatch::class_of(self.hwnd))
+    }
+
+    pub fn keep_visible(&mut self) {
+        self.show(false);
+    }
+
+    fn show(&mut self, raise: bool) {
+        let Some(rect) = window_rect(self.hwnd) else { return };
+        let target = on_screen(rect, self.screen);
+        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if !raise && visible && rect == target && topmost(self.hwnd) {
+            return;
+        }
+        let mut flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        if rect == target {
+            flags |= SWP_NOMOVE;
+        }
+        if unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), target.left, target.top, 0, 0, flags) }.is_ok()
+            && rect != target
+        {
+            self.moved = Some((rect, target));
+        }
+    }
+}
+
+impl Drop for RevealedTray {
+    fn drop(&mut self) {
+        if !self.hook.is_invalid() {
+            unsafe { let _ = UnhookWinEvent(self.hook); }
+        }
+        if !self.is_alive() {
+            return;
+        }
+        let Some(current) = window_rect(self.hwnd) else { return };
+        let mut flags = SWP_NOACTIVATE | SWP_NOSIZE;
+        let position = if let Some((before, _)) = self.moved.filter(|(_, shown)| *shown == current) {
+            before
+        } else {
+            flags |= SWP_NOMOVE;
+            current
+        };
+        flags |= if self.was_visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        let z = self.above.filter(|&h| unsafe { IsWindow(Some(h)) }.as_bool() && topmost(h) == self.was_topmost)
+            .unwrap_or(if self.was_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST });
+        if !self.was_topmost && topmost(self.hwnd) {
+            unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE); }
+        }
+        unsafe { let _ = SetWindowPos(self.hwnd, Some(z), position.left, position.top, 0, 0, flags); }
+    }
+}
+
+unsafe extern "system" fn on_tray_moved(_hook: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _thread: u32, _time: u32) {
+    if object == OBJID_WINDOW.0 && child == 0 && matches!(event, EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE) {
+        super::keep_komet_windows_tray(hwnd);
+    }
+}
+
 fn appbar_data(hwnd: HWND, lparam: isize) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, lParam: LPARAM(lparam), ..Default::default() }
 }
@@ -153,8 +270,7 @@ pub fn windows_side() -> Option<Side> {
 /// Hides Windows' taskbar, saving what to restore first. An existing
 /// marker (a restore that didn't finish) is kept, so the original setting
 /// is never overwritten by our own auto-hide.
-pub fn hide() -> Result<Marker, String> {
-    let main = explorer_main_tray().ok_or("Windows' taskbar was not found")?;
+pub fn hide(main: HWND) -> Result<Marker, String> {
     let m = match read_marker() {
         Some(m) => m,
         None => {
@@ -171,9 +287,18 @@ pub fn hide() -> Result<Marker, String> {
 /// Hides Windows' taskbar windows again (Explorer may re-show them).
 pub fn rehide() {
     for h in explorer_trays() {
-        unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+        hide_tray(h);
+    }
+}
+
+fn hide_tray(hwnd: HWND) {
+    // Hide synchronously without activating Explorer or moving its bar.
+    // A queued hide could arrive after the dock gives the taskbar back.
+    let flags = SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+    if unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && let Err(e) = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) }
+    {
+        log::debug(&format!("taskbar: hiding Windows' taskbar failed: {e}"));
     }
 }
 
@@ -190,10 +315,10 @@ pub struct Keeper(HWINEVENTHOOK);
 
 impl Keeper {
     /// Watches the Explorer that runs now; `None` without one.
-    pub fn start() -> Option<Keeper> {
+    pub fn start(main: HWND) -> Option<Keeper> {
         let mut pid = 0;
         unsafe {
-            GetWindowThreadProcessId(explorer_main_tray()?, Some(&mut pid));
+            GetWindowThreadProcessId(main, Some(&mut pid));
             // 0 would mean every process.
             if pid == 0 {
                 return None;
@@ -214,11 +339,7 @@ impl Drop for Keeper {
 
 unsafe extern "system" fn on_show(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, object: i32, child: i32, _thread: u32, _time: u32) {
     if object == OBJID_WINDOW.0 && child == 0 && is_tray_class(&winwatch::class_of(hwnd)) {
-        // Not `ShowWindowAsync`: a hide still on its way could overtake
-        // `restore`.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
+        hide_tray(hwnd);
     }
 }
 
@@ -250,6 +371,17 @@ pub fn recover_at_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporarily_showing_an_autohidden_tray_keeps_its_size_on_its_monitor() {
+        let screen = RectI { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let bottom = RectI { top: 1078, bottom: 1126, ..screen };
+        let visible = RectI { top: 1032, bottom: 1080, ..screen };
+        assert_eq!(on_screen(bottom, screen), visible);
+        assert_eq!(on_screen(visible, screen), visible);
+        let left = RectI { left: -1966, right: -1918, ..screen };
+        assert_eq!(on_screen(left, screen), RectI { right: -1872, ..screen });
+    }
 
     #[test]
     fn marker_round_trips() {

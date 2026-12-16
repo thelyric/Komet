@@ -31,7 +31,7 @@ pub const SPEED_LEN_V: f32 = 34.0;
 /// The speed on its own, with the network icon turned off.
 pub const SPEED_ALONE_LEN: f32 = 52.0;
 /// The strip that shows the desktop, at the very end.
-pub const DESKTOP_W: f32 = 16.0;
+pub const DESKTOP_W: f32 = 22.0;
 
 /// Where everything on one dock goes (DIPs, from the dock's corner).
 #[derive(Clone, Debug, PartialEq, Default)]

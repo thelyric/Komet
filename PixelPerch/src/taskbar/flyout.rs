@@ -6,13 +6,13 @@
 use std::sync::Once;
 
 use windows::Foundation::Numerics::Vector2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW,
-    GetWindowRect, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_KEYDOWN, WNDCLASSEXW,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
@@ -27,10 +27,8 @@ use crate::render::island::IslandVisual;
 use crate::ui::painter::{Painter, TextCache, draw_on};
 
 pub const CLASS: PCWSTR = w!("PixelPerchFlyout");
-
-/// Its window lost the focus: it may be only a menu that a click in it
-/// opened, so the host decides whether that closes the flyout.
-pub const WM_LOST_FOCUS: u32 = WM_APP + 20;
+/// An internal WM_CLOSE posted after activation moves to another window.
+pub(super) const CLOSE_ON_BLUR: usize = 1;
 
 /// Corner radius and the gap from the dock (DIP).
 const RADIUS: f32 = 12.0;
@@ -46,9 +44,12 @@ pub const LIST_W: f32 = 280.0;
 /// How long a closed flyout takes to fade before it is dropped (ms); a
 /// little longer than the fade itself.
 pub const FADE_MS: u32 = 160;
-/// A glass menu (DIP): its width and row height.
+/// A glass menu (DIP): its width and row heights.
 pub const MENU_W: f32 = 220.0;
+pub const MENU_TASK_W: f32 = 260.0;
 pub const MENU_ROW_H: f32 = 32.0;
+pub const MENU_HEADER_H: f32 = 26.0;
+pub const MENU_SEP_H: f32 = 9.0;
 /// The hover highlight, as on the dock.
 const HOVER_RADIUS: f32 = 8.0;
 const HOVER_ALPHA: u8 = 0x24;
@@ -91,6 +92,24 @@ pub fn list_height(n: usize) -> f32 {
     2.0 * PAD + n as f32 * ROW_H
 }
 
+/// Kind of row inside a glass menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuRowKind {
+    Item,
+    Header,
+    Separator,
+}
+
+impl MenuRowKind {
+    pub fn height(self) -> f32 {
+        match self {
+            MenuRowKind::Item => MENU_ROW_H,
+            MenuRowKind::Header => MENU_HEADER_H,
+            MenuRowKind::Separator => MENU_SEP_H,
+        }
+    }
+}
+
 /// The rows of a menu of `n` items.
 pub fn menu_rows(n: usize) -> Vec<RectF> {
     (0..n).map(|i| RectF { x: PAD, y: PAD + i as f32 * MENU_ROW_H, w: MENU_W - 2.0 * PAD, h: MENU_ROW_H }).collect()
@@ -99,6 +118,63 @@ pub fn menu_rows(n: usize) -> Vec<RectF> {
 /// A menu's size (DIP).
 pub fn menu_size(n: usize) -> (f32, f32) {
     (MENU_W, 2.0 * PAD + n as f32 * MENU_ROW_H)
+}
+
+/// Computes row rectangles and total `(width, height)` in DIP for mixed menu rows.
+pub fn menu_layout(kinds: &[MenuRowKind], width: f32) -> (Vec<RectF>, (f32, f32)) {
+    let mut rects = Vec::with_capacity(kinds.len());
+    let mut y = PAD;
+    let w = width - 2.0 * PAD;
+    for kind in kinds {
+        let h = kind.height();
+        rects.push(RectF { x: PAD, y, w, h });
+        y += h;
+    }
+    (rects, (width, y + PAD))
+}
+
+/// Hit-tests menu rows, ignoring non-interactive headers and separators.
+pub fn menu_hit_kinds(rows: &[RectF], kinds: &[MenuRowKind], x: f32, y: f32) -> Option<usize> {
+    rows.iter()
+        .zip(kinds)
+        .position(|(r, k)| *k == MenuRowKind::Item && r.contains(x, y))
+}
+
+/// Maximum menu height in DIP between `anchor` and the screen's `monitor` edge
+/// along `side`, keeping a `GAP` on both ends.
+pub fn menu_max_height(anchor: RectI, monitor: RectI, scale: f32, side: Side) -> f32 {
+    let px = match side {
+        Side::Bottom => anchor.top - monitor.top,
+        Side::Top => monitor.bottom - anchor.bottom,
+        Side::Left | Side::Right => monitor.bottom - monitor.top,
+    };
+    (px as f32 / scale - 2.0 * GAP).max(0.0)
+}
+
+/// Trims Jump List `sections` (`(item_count, is_tasks, has_header)`) so the menu fits
+/// within `max_h` DIP alongside `fixed_items`. Drops lines from the longest
+/// non-Tasks section first, dropping Tasks only when nothing else remains.
+pub fn fit_jump_sections(sections: &[(usize, bool, bool)], fixed_items: usize, max_h: f32) -> Vec<usize> {
+    let mut keep: Vec<usize> = sections.iter().map(|s| s.0).collect();
+    let total_h = |k: &[usize]| -> f32 {
+        let mut jump_h = 0.0;
+        for (i, &n) in k.iter().enumerate() {
+            if n > 0 {
+                jump_h += MENU_SEP_H + if sections[i].2 { MENU_HEADER_H } else { 0.0 } + n as f32 * MENU_ROW_H;
+            }
+        }
+        2.0 * PAD + fixed_items as f32 * MENU_ROW_H + jump_h
+    };
+    while total_h(&keep) > max_h {
+        let longest = |tasks: bool| {
+            (0..keep.len())
+                .filter(|&i| sections[i].1 == tasks && keep[i] > 0)
+                .max_by_key(|&i| (keep[i], i))
+        };
+        let Some(i) = longest(false).or_else(|| longest(true)) else { break };
+        keep[i] -= 1;
+    }
+    keep
 }
 
 /// The tray icons kept off the dock: a grid of square cells.
@@ -174,15 +250,15 @@ fn register_class() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_KEYDOWN && wp.0 as u16 == VK_ESCAPE.0 {
+    let close = match msg {
+        WM_ACTIVATE => (wp.0 & 0xFFFF) as u32 == WA_INACTIVE,
+        WM_KEYDOWN => wp.0 as u16 == VK_ESCAPE.0,
+        _ => false,
+    };
+    if close {
+        let (reason, next) = if msg == WM_ACTIVATE { (CLOSE_ON_BLUR, lp) } else { (0, LPARAM(0)) };
         unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-        return LRESULT(0);
-    }
-    if msg == WM_ACTIVATE && (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_LOST_FOCUS, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(reason), next);
         }
         return LRESULT(0);
     }
@@ -213,7 +289,12 @@ impl Flyout {
         register_class();
         let s = mon.scale;
         let (w, h) = ((size_dip.0 * s).round() as i32, (size_dip.1 * s).round() as i32);
-        let r = geometry::flyout_rect(anchor, w, h, mon.rect, (GAP * s).round() as i32, side);
+        let gap = (GAP * s).round() as i32;
+        let r = if matches!(kind, FlyoutKind::Menu(MenuOf::Task(_))) {
+            geometry::beside(anchor, w, h, mon.rect, gap, side)
+        } else {
+            geometry::flyout_rect(anchor, w, h, mon.rect, gap, side)
+        };
         let (ox, oy) = pop_origin(r, anchor);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -286,7 +367,8 @@ impl Flyout {
         let s = self.scale;
         let px = r.map(|r| RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s });
         let c = Rgba(theme.text.0, theme.text.1, theme.text.2, HOVER_ALPHA);
-        if let Err(e) = self.visual.set_highlight(px, HOVER_RADIUS * s, c) {
+        // Like Windows' menus, the row lights up under the pointer at once.
+        if let Err(e) = self.visual.set_highlight_now(px, HOVER_RADIUS * s, c) {
             crate::log::debug(&format!("taskbar flyout hover failed: {e}"));
         }
     }
@@ -294,13 +376,6 @@ impl Flyout {
     /// Its monitor's scale.
     pub fn scale(&self) -> f32 {
         self.scale
-    }
-
-    /// Where its window is on screen (physical px).
-    pub fn on_screen(&self) -> Option<RectI> {
-        let mut r = RECT::default();
-        unsafe { GetWindowRect(self.hwnd, &mut r) }.ok()?;
-        Some(RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
     }
 
     /// A client point (physical px) in DIP.
@@ -338,6 +413,48 @@ mod tests {
         assert_eq!(menu_hit(&rows, 20.0, 40.0), Some(1));
         assert_eq!(menu_hit(&rows, 2.0, 40.0), None);
         assert_eq!(menu_hit(&rows, 20.0, 71.0), None);
+    }
+
+    #[test]
+    fn mixed_menu_layout_sizes_and_skips_headers_and_separators_on_hit() {
+        let kinds = [MenuRowKind::Header, MenuRowKind::Item, MenuRowKind::Separator, MenuRowKind::Item];
+        let (rows, size) = menu_layout(&kinds, MENU_TASK_W);
+        assert_eq!(size, (MENU_TASK_W, 6.0 + 26.0 + 32.0 + 9.0 + 32.0 + 6.0));
+        assert_eq!(rows[0], RectF { x: 6.0, y: 6.0, w: 248.0, h: 26.0 });
+        assert_eq!(rows[1], RectF { x: 6.0, y: 32.0, w: 248.0, h: 32.0 });
+        assert_eq!(rows[2], RectF { x: 6.0, y: 64.0, w: 248.0, h: 9.0 });
+        assert_eq!(rows[3], RectF { x: 6.0, y: 73.0, w: 248.0, h: 32.0 });
+        assert_eq!(menu_hit_kinds(&rows, &kinds, 20.0, 15.0), None, "header ignored");
+        assert_eq!(menu_hit_kinds(&rows, &kinds, 20.0, 42.0), Some(1));
+        assert_eq!(menu_hit_kinds(&rows, &kinds, 20.0, 68.0), None, "separator ignored");
+        assert_eq!(menu_hit_kinds(&rows, &kinds, 20.0, 82.0), Some(3));
+    }
+
+    #[test]
+    fn menu_max_height_respects_anchor_edge_and_scale() {
+        let screen = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bottom = RectI { left: 900, top: 1032, right: 948, bottom: 1080 };
+        assert_eq!(menu_max_height(bottom, screen, 1.0, Side::Bottom), 1016.0);
+        assert_eq!(menu_max_height(bottom, screen, 1.5, Side::Bottom), 672.0);
+        let top = RectI { left: 900, top: 0, right: 948, bottom: 48 };
+        assert_eq!(menu_max_height(top, screen, 1.0, Side::Top), 1016.0);
+    }
+
+    #[test]
+    fn fit_jump_sections_drops_longest_non_tasks_first_and_tasks_last() {
+        let sections = [(5, false, true), (5, false, true), (2, true, true)];
+        // Full height: 12 + 3*32 + 3*(26+9) + 12*32 = 12 + 96 + 105 + 384 = 597
+        assert_eq!(fit_jump_sections(&sections, 3, 600.0), vec![5, 5, 2], "fits");
+        assert_eq!(fit_jump_sections(&sections, 3, 505.0), vec![4, 3, 2], "lower longest non-tasks trimmed first");
+        // With 1 section (Tasks=2) + 3 fixed: 12 + 96 + 35 + 64 = 207
+        assert_eq!(fit_jump_sections(&sections, 3, 210.0), vec![0, 0, 2], "tasks kept until last");
+        assert_eq!(fit_jump_sections(&sections, 3, 180.0), vec![0, 0, 1], "tasks trimmed if still too tall");
+        assert_eq!(fit_jump_sections(&sections, 3, 100.0), vec![0, 0, 0], "all trimmed on tiny space");
+
+        // Headerless section omits MENU_HEADER_H (26): 12 + 3*32 + (9 + 2*32) = 181
+        let headerless = [(2, false, false)];
+        assert_eq!(fit_jump_sections(&headerless, 3, 181.0), vec![2], "headerless height skips header row");
+        assert_eq!(fit_jump_sections(&headerless, 3, 180.0), vec![1]);
     }
 
     #[test]

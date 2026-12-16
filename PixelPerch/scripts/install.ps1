@@ -12,16 +12,6 @@ if (Test-Path 'E:\Rust\cargo\bin') {
 }
 New-Item -ItemType Directory -Force $env:TEMP | Out-Null
 
-# Komet, the Start menu, is carried inside the app and written beside it by
-# the setup. Built separately: Komet\build-native.ps1.
-$komet = Join-Path (Split-Path $root) 'Komet\dist\Komet.exe'
-Remove-Item Env:PIXELPERCH_KOMET -ErrorAction SilentlyContinue
-if (Test-Path $komet) {
-    $env:PIXELPERCH_KOMET = $komet
-} else {
-    Write-Host "Komet is not built: the Start menu option will stay off until one is put beside the app."
-}
-
 Push-Location $root
 try {
     cargo build --release

@@ -29,7 +29,7 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use super::geometry::{self, Side};
 use super::hide::{self, Hiding, Place};
 use super::drop;
-use super::layout::{BUTTON_W, Contents, DockParts, TRAY_W, layout_dock, stretch};
+use super::layout::{BUTTON_W, Contents, DOCK_PAD, DockParts, TRAY_W, layout_dock, stretch};
 use super::lens::{GROWTH, Lens};
 use crate::config::{BarShape, Rgba, StartLogo, TaskbarCfg, Theme};
 use crate::controls::panel::{battery_color, battery_glyph};
@@ -557,9 +557,14 @@ impl Bar {
     pub fn raise_strip(&self) {
         // Never over a game that holds the screen: it would minimise (#37).
         if self.hiding.place() == Place::Tucked && !crate::monitors::game_holds_screen() {
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            self.raise();
+        }
+    }
+
+    /// Raises the dock on explicit activation, without taking keyboard focus.
+    pub(super) fn raise(&self) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -874,6 +879,12 @@ impl Drop for Bar {
     }
 }
 
+/// The "Show desktop" strip with the dock's end after it: the pointer pushed
+/// into the corner is on it (#108).
+fn to_the_end(strip: RectF) -> RectF {
+    if strip.w > strip.h { RectF { h: strip.h + DOCK_PAD, ..strip } } else { RectF { w: strip.w + DOCK_PAD, ..strip } }
+}
+
 /// Every clickable part, in DIPs.
 fn hits_of(p: &DockParts) -> Vec<(RectF, BarHit)> {
     let mut v: Vec<(RectF, BarHit)> = has_room(p.start).then_some((p.start, BarHit::Start)).into_iter().collect();
@@ -889,7 +900,7 @@ fn hits_of(p: &DockParts) -> Vec<(RectF, BarHit)> {
     v.extend(p.lang.map(|r| (r, BarHit::Lang)));
     v.extend(p.battery.map(|r| (r, BarHit::Battery)));
     v.extend(p.clock.map(|r| (r, BarHit::Clock)));
-    v.extend(p.desktop.map(|r| (r, BarHit::Desktop)));
+    v.extend(p.desktop.map(|r| (to_the_end(r), BarHit::Desktop)));
     v
 }
 
@@ -1351,6 +1362,7 @@ mod tests {
         assert_eq!(hit_at(&hits, 1.0, 24.0), None);
         let parts = layout_dock(48.0, 1536.0, false, Contents { desktop: true, ..Contents::default() }, BUTTON_W);
         assert_eq!(hit_at(&hits_of(&parts), parts.desktop.unwrap().x + 1.0, 24.0), Some(BarHit::Desktop));
+        assert_eq!(hit_at(&hits_of(&parts), parts.len - 0.5, 24.0), Some(BarHit::Desktop), "to the very end");
     }
 
     #[test]

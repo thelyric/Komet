@@ -43,6 +43,7 @@ Black
 Bluetooth
 Bluetooth and devices
 Bluetooth devices
+Bluetooth devices disconnecting
 Bluetooth is off
 Bottom
 Brightness
@@ -78,10 +79,12 @@ Clipboard history, screenshots and wallpapers
 Clipboard settings
 Clock
 Clock on the dock
+Clock while music plays
 Close
 Close after leaving
 Close all windows
 Close window
+Closed content delay
 Closed corners
 Closed height
 Closed width
@@ -122,6 +125,7 @@ Delete it?
 Delete settings and history too
 Desktop PCs only
 Disconnect
+Disconnected
 Display
 Down and up beside the icon, every second
 Drag all
@@ -133,11 +137,14 @@ Drop files here
 Drop pictures, videos or documents here
 Duplicate
 Dynamic Island and dock
+Edit
 Empty pill
 End
 End task
 Energy saver
+Enter Win or a shortcut such as Ctrl+Alt+Space.
 Enter opens  ·  Ctrl+Enter shows the folder  ·  Esc closes
+Enter to save. For example, Win or Ctrl+Alt+Space
 Events from the calendars you use
 Every screen
 Extend
@@ -162,6 +169,7 @@ Force end
 Forest
 Found 1 event in {} ✓
 Found {} events in {} ✓
+Frequent
 From the section you switch "Daily" on for in the Wallpapers tab
 Full over maximised windows
 Full width
@@ -176,12 +184,14 @@ Getting today's pictures…
 Ghibli
 GitHub couldn't be asked
 Glass
+Global shortcut
 Google Calendar, Outlook or Todoist, by their secret link
 Graphite
 Hang from the edge like the notch, or float above it
 Hanging
 Hanging joins the top edge like a laptop notch
 Heavy rain
+Hidden
 Hidden (password). Click to copy it again.
 Hidden on screen and encrypted for your Windows account
 Hide in fullscreen
@@ -193,6 +203,7 @@ How large the app icons are
 How long the pointer rests before it opens
 How long volume, caps lock… popups stay
 How quickly the island opens and closes
+How soon the clock and other content reappear when closing
 How thick the dock is
 How thick the line is over maximised windows
 Icon size
@@ -229,12 +240,12 @@ Keep room for the island
 Keep what you copy
 Kept in the Tools tab
 Keyboard language
-Komet as the Start menu
-Komet in place of Windows' Start menu
 Language
 Language and region
 Last: {}
 Last: {} · {}
+Launcher
+Launcher language
 Left
 Length
 LibreOffice couldn't convert that file
@@ -252,6 +263,7 @@ Looking for apps on this PC…
 Looking outside…
 Looking…
 Looking… Windows may ask for your location first
+Lower shows more of what is behind the island and the dock
 Lyrics and colours while something plays
 Magnifier
 Main screen
@@ -356,14 +368,18 @@ Office couldn't convert that file
 Office took too long
 On
 On GitHub, every 10 minutes; they are installed when you say so
+On the closed island, between the cover and the bars
 On the island, 10 minutes before each one starts
 On the left, under “Settings for my calendars”, pick a calendar.
 One moment
 Only icons on the buttons
 Only read: PixelPerch never changes your calendar.
 Only that screen's
+Opacity
 Open
 Open Google Calendar's settings with the button below.
+Open Komet
+Open Komet from anywhere in Windows
 Open Outlook's shared calendar settings with the button below.
 Open PixelPerch when you sign in
 Open Todoist's integration settings with the button below.
@@ -390,6 +406,7 @@ Permission wasn't given
 Photos
 Pick an area or a window, from any app
 Pin to taskbar
+Pinned
 Pinned items are always kept
 PixelPerch Settings
 PixelPerch Setup
@@ -405,6 +422,7 @@ Player to follow
 Pop up when Windows' banners are off
 Popup time
 Popups
+Portable app folders
 Power and battery
 Press Enter to save
 Preview files with Space
@@ -429,11 +447,11 @@ Remove
 Remove PixelPerch
 Remove PixelPerch from this PC?
 Removing. Windows may ask for your permission…
+Replace Start
 Rest the pointer on the island at the top of the screen to open it. It starts with Windows; that and everything else is in its Settings.
 Restart
 Right
 Rose
-Runs Komet beside PixelPerch: the dock's Start button and the Windows key open it, with Komet's own look and settings
 Same as Windows
 Saved as {}
 Saved just now
@@ -451,14 +469,17 @@ Search
 Search key
 Search on the dock
 Search the web for “{}”
+Search, shortcuts and launcher appearance
 Second screen only
 Secured
+Separate paths with a semicolon. Enter to save
 Set up
 Setting up
 Settings
 Settings and clipboard history live here
 Settings error
 Shape
+Shortcut
 Show Windows taskbar
 Show Windows' taskbar
 Show desktop
@@ -486,7 +507,6 @@ Space between an island dock and the screen edge
 Speakers
 Start
 Start button
-Start menu
 Start on the dock
 Start settings
 Start with Windows
@@ -541,6 +561,7 @@ Their copies stay out of the history
 Theme
 Theme, shape and size of the island
 Themes
+Themes without an accent of their own use it, and follow when it changes
 Then go to another folder or app and drag them out again
 There is no room for the pictures
 There is no room to work in
@@ -571,6 +592,7 @@ Tools
 Top
 Touchpad
 Town or city
+Tray icons
 Troubleshoot
 Try again
 Try another word, or another tab
@@ -594,6 +616,7 @@ Update ready
 Updated
 Updates
 Updates come from the Microsoft Store
+Use Komet for the Windows key and Start button
 Use PixelPerch's taskbar
 VPN
 Version {}
@@ -613,6 +636,7 @@ What drops down from the island
 What the closed island shows
 What you copy, kept for later
 Whatever you start shows up here
+When a network connects or disconnects
 When nothing is playing
 When several apps have music, the island shows this one
 Where PixelPerch goes
@@ -629,6 +653,7 @@ Widgets
 Windows
 Windows Security
 Windows Update
+Windows accent colour
 Windows asks for your permission once
 Windows asks once; PixelPerch then restarts
 Windows behind don't show through; music colours still do

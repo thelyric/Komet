@@ -54,7 +54,7 @@ fn menu_sized(r: RectI, screen: RectI) -> bool {
     (r.right - r.left) * 2 <= screen.right - screen.left && (r.bottom - r.top) * 4 <= (screen.bottom - screen.top) * 3
 }
 
-fn rect_of(hwnd: HWND) -> Option<RectI> {
+pub(super) fn rect_of(hwnd: HWND) -> Option<RectI> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
     Some(RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
@@ -83,7 +83,7 @@ pub(super) fn menu_against(dock: RectI, screen: RectI) -> bool {
     pid != unsafe { GetCurrentProcessId() } && popup && near(front)
 }
 
-pub(super) fn pointer_in(r: RectI) -> bool {
+fn pointer_in(r: RectI) -> bool {
     let mut p = POINT::default();
     let ok = unsafe { GetCursorPos(&mut p) }.is_ok();
     ok && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
@@ -142,6 +142,11 @@ fn see(hwnd: HWND) -> Option<(String, Seen)> {
 }
 
 impl Host {
+    pub(super) fn komet_bar(&self) -> Option<usize> {
+        let screen = super::KOMET_SCREEN.get().filter(|_| self.mode == super::Mode::Real)?;
+        self.bars.iter().position(|b| b.monitor.rect == screen).or_else(|| self.main_bar())
+    }
+
     /// The windows changed: docks go or come back as `hide` says.
     pub(super) fn refresh_hiding(&mut self) {
         let wanted: HashSet<isize> = self.tasks.handles().collect();
@@ -149,6 +154,7 @@ impl Host {
         self.note_screens(seen.iter().filter(|(_, _, s)| !monitors::is_desktop(&s.class)).map(|(h, id, _)| (*h, id.clone())).collect());
         let windows: Vec<(String, Seen)> = seen.into_iter().map(|(_, id, s)| (id, s)).collect();
         let game = monitors::game_holds_screen();
+        let komet = self.komet_bar();
         let mut reshaped = false;
         for i in 0..self.bars.len() {
             let Some(dock) = self.bars[i].dock() else { continue };
@@ -157,7 +163,8 @@ impl Host {
             let here: Vec<Seen> = windows.iter().filter(|(id, s)| *id == screen.id || monitors::is_desktop(&s.class)).map(|(_, s)| s.clone()).collect();
             let cover = cover_of(&here, screen.rect, dock, self.cfg.hiding(), game);
             let busy = self.in_use(i);
-            let next = self.bars[i].hiding.set_cover(cover, busy).set_panel(panel_here(&screen.id), busy);
+            let panel = komet == Some(i) || panel_here(&screen.id);
+            let next = self.bars[i].hiding.set_cover(cover, busy).set_panel(panel, busy);
             self.apply_hiding(i, next);
             let full = wants_full(self.cfg.width, here.iter().any(|s| s.maximised));
             if self.bars[i].full != full {

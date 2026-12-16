@@ -39,6 +39,12 @@ pub const WM_APP_APPBAR: u32 = WM_APP + 12;
 pub const WM_APP_PINS: u32 = WM_APP + 13;
 /// The network connection changed, for the dock's network button.
 pub const WM_APP_NET: u32 = WM_APP + 14;
+/// Requests Settings from another instance, including across integrity levels.
+pub const WM_APP_SETTINGS: u32 = WM_APP + 15;
+/// Opens Komet from another instance, including across integrity levels.
+pub const WM_APP_OPEN_KOMET: u32 = WM_APP + 16;
+/// Resumes the island when the executable is opened again.
+pub const WM_APP_RESUME: u32 = WM_APP + 17;
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -54,6 +60,10 @@ pub enum AppEvent {
     CapsLock(bool),
     Brightness(u8),
     BluetoothConnected { name: String, battery: Option<u8> },
+    /// A Bluetooth device that was connected went away (#74).
+    BluetoothDisconnected { name: String },
+    /// The Wi-Fi network `name` was joined, or left (#74).
+    WifiChanged { name: String, connected: bool },
     /// The default audio device changed; re-bind volume watchers.
     AudioDeviceChanged,
     /// The media session to show changed (None: nothing is playing anywhere).

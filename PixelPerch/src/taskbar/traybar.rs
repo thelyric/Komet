@@ -4,27 +4,40 @@
 
 use std::collections::{HashMap, HashSet};
 
-use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowRect, KillTimer, MF_STRING,
+    SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+};
+use windows::core::HSTRING;
 
 use super::bar::{BarHit, TRAY_ICON, centred};
 use super::buttons::OpenFlyout;
 use super::flyout::{self, Flyout, FlyoutKind};
-use super::tray::click::{TrayClick, post_click};
+use super::tray::click::{Delivery, TrayClick, owner, post_click};
 use super::tray::host::Icon;
 use super::tray::parse::TrayId;
 use super::tray::settings::{self, IconSetting};
 use super::tray::{in_order, is_mic_sign, order_key, sign_page, split_icons};
-use super::{Host, clock, icons};
+use super::tuck::{menu_against, rect_of};
+use super::{Host, TIMER_TRAY_MENU, clock, icons, winwatch};
+use crate::config::BarMonitors;
 use crate::layout::RectI;
 use crate::log;
 use crate::render::image::icon_bitmap;
 use crate::i18n::tr;
 
-/// How long a right click in the "^" flyout may take the focus away before
-/// the list is closed for it (#96).
-const MENU_HOLD_MS: u64 = 1500;
+pub(super) const TIMER_TRAY_RESTORE: usize = 18;
+
+struct TrayRestore {
+    timer: HWND,
+    front: HWND,
+    window: HWND,
+    pid: u32,
+    due: u64,
+}
 
 /// What the dock knows of the tray between redraws.
 #[derive(Default)]
@@ -41,6 +54,9 @@ pub(super) struct TrayView {
     bitmaps: HashMap<(TrayId, isize, i32), Option<ID2D1Bitmap1>>,
     /// The left button's next release ends a double click already sent.
     swallow_up: bool,
+    /// The overflow and the app that was asked to show its context menu.
+    menu_target: Option<(HWND, u32)>,
+    restore: Option<TrayRestore>,
 }
 
 fn guid_of(id: TrayId) -> Option<u128> {
@@ -60,6 +76,10 @@ fn cursor() -> (i32, i32) {
 
 fn point(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+fn keep_after_blur(flyout: HWND, next: HWND, menu: Option<(HWND, u32)>, next_pid: u32) -> bool {
+    next == flyout || menu.is_some_and(|(parent, owner)| parent == flyout && (next.is_invalid() || next_pid == owner))
 }
 
 impl Host {
@@ -89,9 +109,7 @@ impl Host {
         let after: Vec<TrayId> = self.tray_view.shown.iter().map(|i| i.id).collect();
         if before != after {
             self.refresh_overflow();
-            if let Some(i) = self.tray_bar() {
-                self.redraw(i);
-            }
+            self.redraw_tray_bars();
         }
     }
 
@@ -122,8 +140,7 @@ impl Host {
         view.mic_use = shown.iter().find(|i| is_mic_sign(i.id)).map(|i| i.tip.clone());
         view.shown = shown;
         view.more = more;
-        if self.mic_button().is_some() {
-            // Its own button says it.
+        if hides_windows_mic(self.cfg.mic, self.mic_button().is_some()) {
             self.tray_view.shown.retain(|i| !is_mic_sign(i.id));
         }
         let view = &mut self.tray_view;
@@ -144,29 +161,46 @@ impl Host {
         b
     }
 
-    /// The dock that carries the tray: the primary monitor's (as Windows').
-    pub(super) fn tray_bar(&self) -> Option<usize> {
+    /// The main dock: the primary monitor's (or the first when none is marked).
+    pub(super) fn main_bar(&self) -> Option<usize> {
         self.bars.iter().position(|b| b.monitor.primary).or((!self.bars.is_empty()).then_some(0))
     }
 
+    /// Whether dock `i` shows the tray icons and "^" button.
+    pub(super) fn bar_has_tray(&self, i: usize) -> bool {
+        bar_shows_tray(self.cfg.tray, self.main_bar(), i)
+    }
+
+    /// Redraws every dock that shows the tray.
+    pub(super) fn redraw_tray_bars(&mut self) {
+        for i in 0..self.bars.len() {
+            if self.bar_has_tray(i) {
+                self.redraw(i);
+            }
+        }
+    }
+
     /// What dock `i` shows of the tray: its icons' pictures, and the "^"
-    /// button (whether its flyout is open) when some are kept off it.
+    /// button (whether its flyout is open on this dock) when some are kept off it.
     pub(super) fn tray_scene(&mut self, i: usize) -> (Vec<Option<ID2D1Bitmap1>>, Option<bool>) {
-        if self.tray_bar() != Some(i) {
+        if !self.bar_has_tray(i) {
             return (Vec::new(), None);
         }
         let scale = self.bars[i].monitor.scale;
         let shown = self.tray_view.shown.clone();
         let cells = shown.iter().map(|ic| self.tray_bitmap(ic, scale)).collect();
-        let open = self.flyout.as_ref().is_some_and(|f| f.flyout.kind == FlyoutKind::TrayOverflow);
+        let open = self.flyout.as_ref().is_some_and(|f| f.flyout.kind == FlyoutKind::TrayOverflow && f.bar == i);
         (cells, (!self.tray_view.more.is_empty()).then_some(open))
     }
 
     /// Tells the receiver where the shown icons are, for apps that ask.
-    pub(super) fn publish_tray_rects(&self) {
+    /// When `bar` is given (e.g. a click or hover on another screen), its
+    /// rects are reported so apps open their popups on that screen.
+    pub(super) fn publish_tray_rects_for(&self, bar: Option<usize>) {
         let Some(t) = &self.tray else { return };
         let mut rects = Vec::new();
-        if let Some(i) = self.tray_bar() {
+        let target = bar.filter(|&i| i < self.bars.len() && self.bar_has_tray(i)).or_else(|| self.main_bar());
+        if let Some(i) = target {
             for (k, ic) in self.tray_view.shown.iter().enumerate() {
                 rects.extend(self.bars[i].part_on_screen(BarHit::Tray(k)).map(|r| (ic.id, r)));
             }
@@ -184,15 +218,17 @@ impl Host {
         t.set_rects(rects);
     }
 
-    /// A click on the dock's tray icon `k`.
-    pub(super) fn click_tray(&mut self, k: usize, msg: u32) {
+    /// A click on dock `i`'s tray icon `k`.
+    pub(super) fn click_tray(&mut self, i: usize, k: usize, msg: u32) {
         if let Some(icon) = self.tray_view.shown.get(k).cloned() {
-            self.tray_click(&icon, msg);
+            self.tray_click(i, &icon, msg, None);
         }
     }
 
     /// Passes a button message on an icon to its app as Windows does.
-    fn tray_click(&mut self, icon: &Icon, msg: u32) {
+    fn tray_click(&mut self, i: usize, icon: &Icon, msg: u32, overflow: Option<HWND>) {
+        self.cancel_tray_restore();
+        self.tray_view.menu_target = None;
         let click = match msg {
             WM_LBUTTONDBLCLK => {
                 self.tray_view.swallow_up = true;
@@ -210,44 +246,126 @@ impl Host {
             }
             return;
         }
-        let silent = self.tray.as_ref().is_some_and(|t| t.is_silent(icon.id));
-        if !post_click(icon, click, cursor()) {
-            // Its app is gone without saying so.
-            if let Some(t) = &self.tray {
-                t.remove_window(icon.hwnd);
+        self.publish_tray_rects_for(Some(i));
+        let app = owner(icon);
+        let pid = winwatch::window_pid(app);
+        let front = unsafe { GetForegroundWindow() };
+        let point = cursor();
+        if click == TrayClick::Right && pid != 0 {
+            self.tray_view.menu_target = overflow.map(|hwnd| (hwnd, pid));
+        }
+        match post_click(icon, click, point) {
+            Delivery::Gone => {
+                self.tray_view.menu_target = None;
+                if let Some(t) = &self.tray {
+                    t.remove_window(icon.hwnd);
+                }
+                self.on_tray_changed();
             }
-            self.on_tray_changed();
-        } else if silent {
-            self.click_silent(icon, click);
+            Delivery::Unavailable => {
+                self.tray_view.menu_target = None;
+                self.click_unavailable(i, icon, click, overflow, point);
+            }
+            Delivery::Sent if click == TrayClick::Left => {
+                // Give the icon's own click handler (or a double click) first go.
+                if let Some(window) = winwatch::tray_app_window(app).filter(|h| winwatch::needs_tray_restore(*h))
+                {
+                    let timer = self.bars[i].hwnd;
+                    let delay = unsafe { GetDoubleClickTime() };
+                    if unsafe { SetTimer(Some(timer), TIMER_TRAY_RESTORE, delay, None) } != 0 {
+                        let due = super::buttons::now_ms() + u64::from(delay);
+                        self.tray_view.restore = Some(TrayRestore { timer, front, window, pid, due });
+                    }
+                }
+            }
+            Delivery::Sent => {}
         }
     }
 
-    /// A click whose app hasn't said where clicks go: it is asked once more,
-    /// and meanwhile its program can be opened.
-    fn click_silent(&mut self, icon: &Icon, click: TrayClick) {
-        if let Some(t) = &self.tray {
+    fn cancel_tray_restore(&mut self) {
+        if let Some(restore) = self.tray_view.restore.take() {
+            unsafe { let _ = KillTimer(Some(restore.timer), TIMER_TRAY_RESTORE); }
+        }
+    }
+
+    pub(super) fn finish_tray_restore(&mut self, timer: HWND) {
+        if self.tray_view.restore.as_ref().is_some_and(|p| p.timer == timer && super::buttons::now_ms() < p.due) {
+            return;
+        }
+        unsafe { let _ = KillTimer(Some(timer), TIMER_TRAY_RESTORE); }
+        let Some(restore) = self.tray_view.restore.take_if(|pending| pending.timer == timer) else { return };
+        if unsafe { GetForegroundWindow() } == restore.front
+            && winwatch::window_pid(restore.window) == restore.pid
+            && winwatch::needs_tray_restore(restore.window)
+        {
+            winwatch::activate(restore.window.0 as isize);
+        }
+    }
+
+    /// A click whose callback is unknown or refused. Open its window, or
+    /// offer Open in a menu that leaves the overflow in place.
+    fn click_unavailable(&mut self, i: usize, icon: &Icon, click: TrayClick, overflow: Option<HWND>, (x, y): (i32, i32)) {
+        if let Some(t) = &self.tray
+            && t.is_silent(icon.id)
+        {
             t.ask_silent();
         }
-        let Some(i) = self.tray_bar() else { return };
         if click == TrayClick::Right {
-            let on_dock = self.tray_view.shown.iter().position(|s| s.id == icon.id);
-            let anchor = self.bars[i].part_on_screen(on_dock.map_or(BarHit::Chevron, BarHit::Tray));
-            self.silent_menu(i, icon, anchor);
-        } else if click == TrayClick::Left {
-            crate::controls::system::open(&icon.exe);
+            if let Some(hwnd) = overflow {
+                self.tray_view.menu_target = Some((hwnd, std::process::id()));
+                unsafe {
+                    let Ok(menu) = CreatePopupMenu() else { return };
+                    let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(tr("Open")));
+                    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, None, hwnd, None);
+                    let _ = DestroyMenu(menu);
+                    if pick.0 == 1 {
+                        winwatch::open_tray_app(owner(icon), &icon.exe);
+                    }
+                }
+            } else {
+                let anchor = self.tray_view.shown.iter().position(|s| s.id == icon.id).and_then(|k| self.bars[i].part_on_screen(BarHit::Tray(k)));
+                self.silent_menu(i, icon, anchor);
+            }
+        } else if matches!(click, TrayClick::Left | TrayClick::Double) {
+            winwatch::open_tray_app(owner(icon), &icon.exe);
+        }
+    }
+
+    pub(super) fn keep_flyout_after_blur(&self, hwnd: isize, next: isize) -> bool {
+        let hwnd = HWND(hwnd as *mut _);
+        let front = unsafe { GetForegroundWindow() };
+        let next = if front.is_invalid() { HWND(next as *mut _) } else { front };
+        keep_after_blur(hwnd, next, self.tray_view.menu_target, winwatch::window_pid(next))
+    }
+
+    pub(super) fn update_tray_focus(&mut self) {
+        let front = unsafe { GetForegroundWindow() };
+        if self.tray_view.restore.as_ref().is_some_and(|pending| front != pending.front) {
+            self.cancel_tray_restore();
+        }
+        let Some((popup, pid)) = self.tray_view.menu_target else { return };
+        if !self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd == popup) {
+            self.tray_view.menu_target = None;
+            return;
+        }
+        if !front.is_invalid() && front != popup && winwatch::window_pid(front) != pid {
+            self.tray_view.menu_target = None;
+            self.on_flyout_left(front.0 as isize);
         }
     }
 
     /// "^": opens the flyout with the icons kept off the dock, or closes it.
     pub(super) fn toggle_overflow(&mut self, i: usize) {
         let kind = FlyoutKind::TrayOverflow;
-        if self.flyout.as_ref().is_some_and(|f| f.flyout.kind == kind) {
+        if let Some(f) = self.flyout.as_ref().filter(|f| f.flyout.kind == kind) {
+            let same = f.bar == i;
             self.close_flyout();
-            self.redraw(i);
-            return;
+            if same {
+                return;
+            }
         }
         self.sweep_tray();
-        let last = self.last_close.as_ref().map(|(k, t)| (k, *t));
+        let last = self.last_close.as_ref().filter(|(_, b, _)| *b == i).map(|(k, _, t)| (k, *t));
         if !flyout::should_reopen(last, &kind, super::buttons::now_ms()) || self.tray_view.more.is_empty() {
             return;
         }
@@ -262,6 +380,7 @@ impl Host {
                 open.flyout.show();
                 self.replace_flyout(open);
                 self.redraw(i);
+                self.publish_tray_rects_for(Some(i));
             }
             Err(e) => log::debug(&format!("taskbar tray flyout failed: {e}")),
         }
@@ -307,20 +426,69 @@ impl Host {
         }
     }
 
+    /// The open flyout lost the focus, or Esc was pressed: it closes. The "^"
+    /// flyout stays while the menu of an icon in it is open, as Windows'
+    /// does, and the dock with it (#142).
+    pub(super) fn on_flyout_left(&mut self, next: isize) {
+        let Some(f) = self.flyout.as_ref() else { return };
+        let hwnd = f.flyout.hwnd;
+        if (self.keep_flyout_after_blur(hwnd.0 as isize, next) || self.tray_menu_open())
+            && unsafe { SetTimer(Some(hwnd), TIMER_TRAY_MENU, TRAY_MENU_MS, None) } != 0
+        {
+            return;
+        }
+        self.close_flyout();
+    }
+
+    /// Looks whether that menu has gone.
+    pub(super) fn on_tray_menu_timer(&mut self) {
+        let Some(hwnd) = self.flyout.as_ref().map(|f| f.flyout.hwnd) else { return };
+        // Clicked again, it has the focus and closes by losing it.
+        let front = unsafe { GetForegroundWindow() };
+        let focused = front == hwnd;
+        if !focused && (self.tray_menu_open() || !front.is_invalid() && self.keep_flyout_after_blur(hwnd.0 as isize, front.0 as isize)) {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_TRAY_MENU);
+        }
+        if !focused {
+            self.close_flyout();
+        }
+    }
+
+    fn tray_menu_open(&self) -> bool {
+        let Some(f) = self.flyout.as_ref().filter(|f| f.is_overflow()) else { return false };
+        let (Some(at), Some(b), Some(r)) = (self.tray_menu, self.bars.get(f.bar), rect_of(f.flyout.hwnd)) else { return false };
+        waits_for_menu(super::buttons::now_ms().saturating_sub(at), || menu_against(r, b.monitor.rect))
+    }
+
     /// A button message in the "^" flyout (client px).
     pub(super) fn overflow_click(&mut self, msg: u32, lp: windows::Win32::Foundation::LPARAM) {
         let Some(f) = self.flyout.as_ref() else { return };
+        let bar = f.bar;
+        let hwnd = f.flyout.hwnd;
         let (px, py) = point(lp);
         let (x, y) = f.flyout.to_dip(px, py);
         let cells = flyout::overflow_cells(f.tray.len());
         if let Some(icon) = flyout::menu_hit(&cells, x, y).and_then(|k| f.tray.get(k).cloned()) {
-            // The app's own menu takes the focus as it opens: the list stays
-            // up behind it, as Windows' own list does (#96).
-            if msg == WM_RBUTTONUP {
-                self.flyout_hold = Some(super::buttons::now_ms() + MENU_HOLD_MS);
-            }
-            self.tray_click(&icon, msg);
+            self.tray_menu = (msg == WM_RBUTTONUP).then(super::buttons::now_ms);
+            self.tray_click(bar, &icon, msg, Some(hwnd));
         }
+    }
+
+    /// The volume changed: a tip up over the speaker says the new level at
+    /// once, not only when the pointer comes back (#60).
+    pub(super) fn update_sound_tip(&mut self, volume: Option<(f32, bool)>) {
+        let Some((key, BarHit::Sound)) = self.hover else { return };
+        if !self.tip.is_shown() {
+            return;
+        }
+        let Some(i) = self.bars.iter().position(|b| b.hwnd.0 as isize == key) else { return };
+        let Some(anchor) = self.bars[i].part_on_screen(BarHit::Sound) else { return };
+        let mon = self.bars[i].monitor.clone();
+        let words = if volume.is_some() { sound_words(volume) } else { sound_tip() };
+        self.tip.update(&self.dev, &self.text, &self.theme, &words, anchor, &mon, self.side);
     }
 
     /// The pointer has rested on a part of dock `i`: its tip (and, on a tray
@@ -337,10 +505,11 @@ impl Host {
             return;
         }
         let text = match part {
-            BarHit::Tray(k) => match self.tray_view.shown.get(k) {
+            BarHit::Tray(k) => match self.tray_view.shown.get(k).cloned() {
                 Some(ic) => {
-                    post_click(ic, TrayClick::Hover, cursor());
-                    ic.tip.clone()
+                    self.publish_tray_rects_for(Some(i));
+                    post_click(&ic, TrayClick::Hover, cursor());
+                    ic.tip
                 }
                 None => String::new(),
             },
@@ -373,9 +542,91 @@ impl Host {
 
 /// "Volume 45%", or "Muted".
 fn sound_tip() -> String {
-    match crate::controls::audio::Audio::new().ok().and_then(|a| a.volume()) {
+    sound_words(crate::controls::audio::Audio::new().ok().and_then(|a| a.volume()))
+}
+
+/// The speaker tip's words for a level and mute.
+fn sound_words(volume: Option<(f32, bool)>) -> String {
+    match volume {
         Some((_, true)) => tr("Muted").into(),
         Some((level, false)) => format!("{} {}%", tr("Volume"), (level * 100.0).round() as u8),
         None => tr("Sound").into(),
+    }
+}
+
+/// How often an icon's open menu is looked for.
+const TRAY_MENU_MS: u32 = 150;
+/// How long an app may take to put up its menu.
+const MENU_COMES_MS: u64 = 700;
+
+/// Whether the "^" flyout stays, `since` ms after a right click in it.
+fn waits_for_menu(since: u64, open: impl FnOnce() -> bool) -> bool {
+    since < MENU_COMES_MS || open()
+}
+
+/// Whether dock `i` shows the tray icons and "^" button.
+pub(super) fn bar_shows_tray(mode: BarMonitors, main: Option<usize>, i: usize) -> bool {
+    match mode {
+        BarMonitors::All => true,
+        BarMonitors::Primary => main == Some(i),
+    }
+}
+
+/// Whether Windows' own "microphone in use" icon leaves the dock's tray:
+/// when the dock's mic is off in Settings (no mic shows at all), or when
+/// the dock's own mic button already says it.
+fn hides_windows_mic(dock_mic: bool, own_button: bool) -> bool {
+    !dock_mic || own_button
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_stays_open_for_its_tray_menu_and_closes_for_another_app() {
+        let flyout = HWND(1 as *mut _);
+        let next = HWND(2 as *mut _);
+        let menu = Some((flyout, 100));
+        assert!(keep_after_blur(flyout, next, menu, 100));
+        assert!(!keep_after_blur(flyout, next, menu, 101));
+        assert!(!keep_after_blur(flyout, next, Some((HWND(3 as *mut _), 100)), 100));
+        assert!(!keep_after_blur(flyout, next, None, 100));
+    }
+
+    #[test]
+    fn the_speaker_tip_says_the_level_or_muted() {
+        assert_eq!(sound_words(Some((0.45, false))), "Volume 45%");
+        assert_eq!(sound_words(Some((0.45, true))), "Muted");
+        assert_eq!(sound_words(None), "Sound");
+    }
+
+    #[test]
+    fn windows_mic_icon_is_hidden_when_the_dock_mic_is_off() {
+        // Off in Settings: no mic of any kind on the dock.
+        assert!(hides_windows_mic(false, false));
+        // On, with its own button: that button says it.
+        assert!(hides_windows_mic(true, true));
+        // On, but this PC has no mic button: Windows' sign stays.
+        assert!(!hides_windows_mic(true, false));
+    }
+
+    #[test]
+    fn the_flyout_stays_while_an_icons_menu_comes_and_is_open() {
+        assert!(waits_for_menu(50, || false), "the menu is on its way");
+        assert!(waits_for_menu(60_000, || true), "as long as it is open");
+        assert!(!waits_for_menu(MENU_COMES_MS, || false), "none came, or it has gone");
+    }
+
+    #[test]
+    fn tray_shows_only_on_main_screen_or_on_every_screen() {
+        assert!(bar_shows_tray(BarMonitors::Primary, Some(0), 0));
+        assert!(!bar_shows_tray(BarMonitors::Primary, Some(0), 1));
+        assert!(bar_shows_tray(BarMonitors::Primary, Some(1), 1));
+        assert!(!bar_shows_tray(BarMonitors::Primary, Some(1), 0));
+        assert!(!bar_shows_tray(BarMonitors::Primary, None, 0));
+        assert!(bar_shows_tray(BarMonitors::All, Some(0), 0));
+        assert!(bar_shows_tray(BarMonitors::All, Some(0), 1));
+        assert!(bar_shows_tray(BarMonitors::All, Some(1), 0));
     }
 }

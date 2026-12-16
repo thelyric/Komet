@@ -41,18 +41,6 @@ try {
     $new = ([regex]'(?m)^version = "[^"]*"').Replace($toml, "version = `"$Version`"", 1)
     if ($new -ne $toml) { [IO.File]::WriteAllText("$root\Cargo.toml", $new) }
     Step 'Tests' { cargo test --quiet }
-    # Komet, the Start menu, is carried inside the app (build.rs reads it at
-    # this moment) and put beside the app by the setup. Built separately:
-    # Komet\build-native.ps1.
-    $komet = Join-Path (Split-Path $root) 'Komet\dist\Komet.exe'
-    Remove-Item Env:PIXELPERCH_KOMET -ErrorAction SilentlyContinue
-    if (Test-Path $komet) {
-        # A path that counts as a change: the build script reads it again.
-        $env:PIXELPERCH_KOMET = $komet
-        Write-Host "== Komet: $komet"
-    } else {
-        Write-Host "== Komet: not built; the Start menu option stays off until one is put beside the app"
-    }
     Step 'Build' { cargo build --release }
 
     $dist = Join-Path $root 'dist'
@@ -68,7 +56,6 @@ try {
     Remove-Item -Recurse -Force $box -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force "$box\PixelPerch" | Out-Null
     Copy-Item 'target\release\pixelperch.exe' "$box\PixelPerch\pixelperch.exe"
-    if (Test-Path $komet) { Copy-Item $komet "$box\PixelPerch\komet.exe" }
     Compress-Archive -Path "$box\PixelPerch" -DestinationPath $zip -Force
     Remove-Item -Recurse -Force $box
     Write-Host "Ready: $setup, $zip"

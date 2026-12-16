@@ -1,12 +1,17 @@
 //! Screen brightness: the built-in panel through WMI, external monitors
 //! through DDC/CI. Both are best-effort; a PC with neither gets Unsupported.
 
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
     PHYSICAL_MONITOR, SetMonitorBrightness,
 };
 use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
@@ -16,7 +21,7 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
     WbemLocator,
 };
-use windows::core::{BOOL, BSTR, Result, w};
+use windows::core::{BOOL, BSTR, PCWSTR, Result, w};
 
 /// A screen whose brightness can change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +54,8 @@ pub struct Display {
     ddc: Vec<Ddc>,
     /// The screen the slider changes; only that one (#36).
     chosen: Option<Screen>,
-    /// The monitors there were when last looked for (raw handles).
-    monitors: Vec<isize>,
+    /// The monitors there were when last looked for (handles and device IDs).
+    monitors: Vec<MonitorKey>,
     /// When the chosen screen last failed to answer and was looked for again.
     looked: Option<std::time::Instant>,
 }
@@ -68,8 +73,9 @@ impl Display {
     /// monitor comes or goes, and when the user switches screens.
     fn find_screens(&mut self) {
         self.built_in = self.wmi.as_ref().is_some_and(|s| wmi_brightness(s).is_ok());
-        self.ddc = ddc_screens();
-        self.monitors = monitor_ids();
+        let list = connected_monitors();
+        self.ddc = ddc_screens(&list);
+        self.monitors = list.into_iter().map(|(_, k)| k).collect();
         let all = self.screens();
         if self.chosen.is_none_or(|c| !all.contains(&c)) {
             self.chosen = all.first().copied();
@@ -78,7 +84,8 @@ impl Display {
 
     /// A monitor was plugged in, out or swapped: look again.
     pub fn follow_monitors(&mut self) {
-        if monitor_ids() != self.monitors {
+        let now: Vec<MonitorKey> = connected_monitors().into_iter().map(|(_, k)| k).collect();
+        if now != self.monitors {
             self.find_screens();
         }
     }
@@ -87,10 +94,11 @@ impl Display {
     /// looks for the screens again, at most every half minute, and reads
     /// the brightness again.
     pub fn look_again(&mut self) -> Option<f32> {
-        if self.looked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(LOOK_AGAIN_SECS)) {
+        let now = std::time::Instant::now();
+        if !should_look_again(self.chosen, self.looked, now) {
             return None;
         }
-        self.looked = Some(std::time::Instant::now());
+        self.looked = Some(now);
         self.find_screens();
         self.brightness()
     }
@@ -220,38 +228,204 @@ fn monitors() -> Vec<HMONITOR> {
     mons
 }
 
-fn monitor_ids() -> Vec<isize> {
-    monitors().into_iter().map(|h| h.0 as isize).collect()
+/// A connected monitor's identity: handle plus PnP device ID (read from GDI,
+/// without touching DDC/CI) so a swapped monitor is still probed afresh even
+/// if Windows reuses the handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MonitorKey {
+    handle: isize,
+    device: String,
+}
+
+fn monitor_device_id(h: HMONITOR) -> String {
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(h, &mut mi as *mut _ as *mut _).as_bool() {
+            return String::new();
+        }
+        let mut dev = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if !EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dev, 0).as_bool() {
+            return String::new();
+        }
+        let len = dev.DeviceID.iter().position(|&c| c == 0).unwrap_or(dev.DeviceID.len());
+        String::from_utf16_lossy(&dev.DeviceID[..len])
+    }
+}
+
+fn connected_monitors() -> Vec<(HMONITOR, MonitorKey)> {
+    monitors().into_iter().map(|h| (h, MonitorKey { handle: h.0 as isize, device: monitor_device_id(h) })).collect()
 }
 
 /// The least time between two looks for a screen that stopped answering.
 const LOOK_AGAIN_SECS: u64 = 30;
 
-/// Every external monitor that answers a brightness question; the rest
-/// (the built-in panel among them) are let go at once.
-fn ddc_screens() -> Vec<Ddc> {
-    let mut out = Vec::new();
-    for h in monitors() {
-        let mut n = 0u32;
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(h, &mut n) }.is_err() || n == 0 {
-            continue;
-        }
-        let mut list = vec![PHYSICAL_MONITOR::default(); n as usize];
-        if unsafe { GetPhysicalMonitorsFromHMONITOR(h, &mut list) }.is_err() {
-            continue;
-        }
-        for monitor in list {
-            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-            if unsafe { GetMonitorBrightness(monitor.hPhysicalMonitor, &mut min, &mut cur, &mut max) } != 0 && max > min {
-                out.push(Ddc { monitor, min, max });
-            } else {
-                unsafe {
-                    let _ = DestroyPhysicalMonitors(&[monitor]);
+/// Only re-probe when a previously working screen stopped answering (e.g.
+/// stale handle after sleep), not when no screen supported brightness at all.
+fn should_look_again(chosen: Option<Screen>, looked: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    chosen.is_some() && looked.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(LOOK_AGAIN_SECS))
+}
+
+/// Remembers which monitors answered DDC/CI and which failed, across
+/// `Display` instances (Quick Controls drops its service on close). A monitor
+/// that never supported DDC/CI is skipped while it stays connected: active
+/// adapters such as DP-to-VGA blank the screen on every failed
+/// `GetMonitorBrightness` query (#85).
+struct DdcMemory<K> {
+    worked: Vec<K>,
+    failed: Vec<K>,
+}
+
+impl<K> DdcMemory<K> {
+    const fn new() -> DdcMemory<K> {
+        DdcMemory { worked: Vec::new(), failed: Vec::new() }
+    }
+}
+
+impl<K: Clone + PartialEq> DdcMemory<K> {
+    fn probe<T>(&mut self, current: &[K], mut query: impl FnMut(&K) -> Vec<T>) -> Vec<T> {
+        self.worked.retain(|k| current.contains(k));
+        self.failed.retain(|k| current.contains(k));
+        let mut out = Vec::new();
+        for key in current {
+            if self.failed.contains(key) {
+                continue;
+            }
+            let found = query(key);
+            if found.is_empty() {
+                if !self.worked.contains(key) {
+                    self.failed.push(key.clone());
                 }
+            } else {
+                if !self.worked.contains(key) {
+                    self.worked.push(key.clone());
+                }
+                out.extend(found);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct DdcFailures {
+    counts: BTreeMap<String, u8>,
+    seen: HashSet<String>,
+}
+
+fn parse_ddc_failures(text: &str, version: &str) -> Option<BTreeMap<String, u8>> {
+    let mut counts = BTreeMap::new();
+    let mut lines = text.lines().peekable();
+    // The first line is the app version; after an update every skipped monitor gets one more try.
+    let retry = lines.next_if(|line| !line.contains('\t')) != Some(version);
+    for line in lines {
+        let (count, device) = line.split_once('\t')?;
+        let count = match count {
+            "1" => 1,
+            "2" => 2,
+            _ => return None,
+        };
+        let count = if retry { 1 } else { count };
+        if device.is_empty() || device.contains(char::is_control) || counts.insert(device.to_owned(), count).is_some() {
+            return None;
+        }
+    }
+    Some(counts)
+}
+
+fn should_skip_ddc(failures: &DdcFailures, device: &str) -> bool {
+    // A second failure only changes what happens on the next start.
+    failures.counts.get(device) == Some(&2) && !failures.seen.contains(device)
+}
+
+fn remember_ddc_result(failures: &mut DdcFailures, device: &str, answered: bool) -> bool {
+    if device.is_empty() {
+        return false;
+    }
+    let first = failures.seen.insert(device.to_owned());
+    if answered {
+        return failures.counts.remove(device).is_some();
+    }
+    if first {
+        let count = failures.counts.entry(device.to_owned()).or_default();
+        *count = (*count + 1).min(2);
+    }
+    first
+}
+
+fn ddc_skip_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("ddc-skip.txt")
+}
+
+fn read_ddc_failures() -> DdcFailures {
+    let counts = std::fs::read_to_string(ddc_skip_path()).ok().and_then(|text| parse_ddc_failures(&text, env!("CARGO_PKG_VERSION")));
+    DdcFailures { counts: counts.unwrap_or_default(), seen: HashSet::new() }
+}
+
+fn write_ddc_failures(failures: &DdcFailures) -> std::io::Result<()> {
+    use std::fmt::Write;
+
+    let path = ddc_skip_path();
+    let tmp = path.with_extension("tmp");
+    let mut text = String::new();
+    let _ = writeln!(text, "{}", env!("CARGO_PKG_VERSION"));
+    for (device, count) in &failures.counts {
+        let _ = writeln!(text, "{count}\t{device}");
+    }
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
+static DDC_MEMORY: Mutex<Option<(DdcMemory<MonitorKey>, DdcFailures)>> = Mutex::new(None);
+
+fn probe_ddc_monitor(h: HMONITOR) -> (Vec<Ddc>, Option<bool>) {
+    let mut n = 0u32;
+    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(h, &mut n) }.is_err() || n == 0 {
+        return (Vec::new(), None);
+    }
+    let mut list = vec![PHYSICAL_MONITOR::default(); n as usize];
+    if unsafe { GetPhysicalMonitorsFromHMONITOR(h, &mut list) }.is_err() {
+        return (Vec::new(), None);
+    }
+    let mut out = Vec::new();
+    let mut answered = false;
+    for monitor in list {
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        let ok = unsafe { GetMonitorBrightness(monitor.hPhysicalMonitor, &mut min, &mut cur, &mut max) } != 0;
+        answered |= ok;
+        if ok && max > min {
+            out.push(Ddc { monitor, min, max });
+        } else {
+            unsafe {
+                let _ = DestroyPhysicalMonitors(&[monitor]);
             }
         }
     }
-    out
+    (out, Some(answered))
+}
+
+/// Every external monitor that answers a brightness question; the rest
+/// (the built-in panel and monitors without DDC/CI) are let go at once and
+/// remembered to avoid repeated queries, including across app starts.
+fn ddc_screens(connected: &[(HMONITOR, MonitorKey)]) -> Vec<Ddc> {
+    let keys: Vec<MonitorKey> = connected.iter().map(|(_, k)| k.clone()).collect();
+    let mut state = DDC_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let (mem, failures) = state.get_or_insert_with(|| (DdcMemory::new(), read_ddc_failures()));
+    let mut changed = false;
+    let found = mem.probe(&keys, |key| {
+        if should_skip_ddc(failures, &key.device) {
+            return Vec::new();
+        }
+        let (found, answered) = connected.iter().find(|(_, k)| k == key).map(|(h, _)| probe_ddc_monitor(*h)).unwrap_or_default();
+        if let Some(answered) = answered {
+            changed |= remember_ddc_result(failures, &key.device, answered);
+        }
+        found
+    });
+    if changed {
+        let _ = write_ddc_failures(failures);
+    }
+    found
 }
 
 #[cfg(test)]
@@ -268,6 +442,145 @@ mod screen_tests {
         assert_eq!(next_screen(&screens(true, 0), Some(Screen::External(1))), Some(Screen::BuiltIn));
         assert_eq!(next_screen(&[], None), None);
         assert_eq!(screens(false, 1), [Screen::External(0)]);
+    }
+
+    #[test]
+    fn a_monitor_that_fails_ddc_is_skipped_until_disconnected() {
+        let mut mem = DdcMemory::new();
+        let (hdmi, vga) = (1, 2);
+        let mut queried = Vec::new();
+        let found = mem.probe(&[hdmi, vga], |&m| {
+            queried.push(m);
+            if m == hdmi { vec!["hdmi"] } else { vec![] }
+        });
+        assert_eq!(found, ["hdmi"]);
+        assert_eq!(queried, [hdmi, vga]);
+
+        // Reopening Quick Controls does not query the failing monitor again.
+        queried.clear();
+        let found = mem.probe(&[hdmi, vga], |&m| {
+            queried.push(m);
+            if m == hdmi { vec!["hdmi"] } else { vec![] }
+        });
+        assert_eq!(found, ["hdmi"]);
+        assert_eq!(queried, [hdmi]);
+
+        // Once disconnected, a later monitor on that slot is probed again.
+        queried.clear();
+        let _ = mem.probe(&[hdmi], |&m| {
+            queried.push(m);
+            vec!["hdmi"]
+        });
+        queried.clear();
+        let found = mem.probe(&[hdmi, vga], |&m| {
+            queried.push(m);
+            vec![m]
+        });
+        assert_eq!(found, [hdmi, vga]);
+        assert_eq!(queried, [hdmi, vga]);
+    }
+
+    #[test]
+    fn a_swapped_monitor_with_the_same_handle_is_probed_again() {
+        let mut mem = DdcMemory::new();
+        let old = MonitorKey { handle: 2, device: "MONITOR\\OLD".into() };
+        let new = MonitorKey { handle: 2, device: "MONITOR\\NEW".into() };
+        assert!(mem.probe(std::slice::from_ref(&old), |_| Vec::<&str>::new()).is_empty());
+        let mut probed = false;
+        let found = mem.probe(std::slice::from_ref(&new), |_| {
+            probed = true;
+            vec!["ddc"]
+        });
+        assert!(probed);
+        assert_eq!(found, ["ddc"]);
+    }
+
+    #[test]
+    fn a_previously_working_monitor_is_not_permanently_skipped_after_a_miss() {
+        let mut mem = DdcMemory::new();
+        assert_eq!(mem.probe(&[1], |_| vec!["ok"]), ["ok"]);
+        // A transient miss (for instance waking from sleep) still retries next time.
+        assert!(mem.probe(&[1], |_| Vec::<&str>::new()).is_empty());
+        let mut retried = false;
+        let found = mem.probe(&[1], |_| {
+            retried = true;
+            vec!["back"]
+        });
+        assert!(retried);
+        assert_eq!(found, ["back"]);
+    }
+
+    #[test]
+    fn ddc_failure_file_requires_valid_unique_entries() {
+        let counts = parse_ddc_failures("1.0\r\n1\tMONITOR\\ONE\r\n2\tMONITOR\\TWO\n", "1.0").unwrap();
+        assert_eq!(counts, BTreeMap::from([("MONITOR\\ONE".into(), 1), ("MONITOR\\TWO".into(), 2)]));
+        assert_eq!(parse_ddc_failures("", "1.0"), Some(BTreeMap::new()));
+        for bad in ["1.0\ngarbled", "1.0\n2\t", "1.0\n3\tMONITOR\\ONE", "1.0\n1\tMONITOR\\ONE\tbad", "1.0\n2\tA\n1\tA"] {
+            assert_eq!(parse_ddc_failures(bad, "1.0"), None);
+        }
+    }
+
+    #[test]
+    fn ddc_update_gives_skipped_monitors_one_more_try() {
+        let text = "1.0\n2\tMONITOR\\ONE\n1\tMONITOR\\TWO\n";
+        let same = parse_ddc_failures(text, "1.0").unwrap();
+        assert_eq!(same, BTreeMap::from([("MONITOR\\ONE".into(), 2), ("MONITOR\\TWO".into(), 1)]));
+        let device = "MONITOR\\ONE";
+        assert!(should_skip_ddc(&DdcFailures { counts: same, seen: HashSet::new() }, device));
+
+        let newer = parse_ddc_failures(text, "1.1").unwrap();
+        assert_eq!(newer, BTreeMap::from([("MONITOR\\ONE".into(), 1), ("MONITOR\\TWO".into(), 1)]));
+        let mut run = DdcFailures { counts: newer, seen: HashSet::new() };
+        assert!(!should_skip_ddc(&run, device));
+        // One more failure after the update skips it again from the next start.
+        assert!(remember_ddc_result(&mut run, device, false));
+        assert!(should_skip_ddc(&DdcFailures { counts: run.counts, seen: HashSet::new() }, device));
+
+        // A file from before versions were saved counts as an older version.
+        assert_eq!(parse_ddc_failures("2\tMONITOR\\ONE\n", "1.0"), Some(BTreeMap::from([(device.into(), 1)])));
+    }
+
+    #[test]
+    fn ddc_skips_only_after_two_separate_failed_runs() {
+        let device = "MONITOR\\TEST";
+        let mut run = DdcFailures::default();
+        assert!(!should_skip_ddc(&run, device));
+        assert!(remember_ddc_result(&mut run, device, false));
+        assert!(!remember_ddc_result(&mut run, device, false));
+        assert_eq!(run.counts.get(device), Some(&1));
+
+        let mut run = DdcFailures { counts: run.counts, seen: HashSet::new() };
+        assert!(!should_skip_ddc(&run, device));
+        assert!(remember_ddc_result(&mut run, device, false));
+        assert!(!should_skip_ddc(&run, device));
+
+        let run = DdcFailures { counts: run.counts, seen: HashSet::new() };
+        assert!(should_skip_ddc(&run, device));
+        assert!(!should_skip_ddc(&run, "MONITOR\\OTHER"));
+        assert!(!should_skip_ddc(&run, ""));
+    }
+
+    #[test]
+    fn ddc_answers_clear_failures_and_empty_ids_are_ignored() {
+        let device = "MONITOR\\TEST";
+        let mut run = DdcFailures { counts: BTreeMap::from([(device.into(), 1)]), seen: HashSet::new() };
+        assert!(remember_ddc_result(&mut run, device, false));
+        assert!(remember_ddc_result(&mut run, device, true));
+        assert!(!remember_ddc_result(&mut run, device, false));
+        assert!(!remember_ddc_result(&mut run, "", false));
+        assert!(run.counts.is_empty());
+    }
+
+    #[test]
+    fn look_again_waits_for_a_chosen_screen_and_its_cooldown() {
+        let now = std::time::Instant::now();
+        let old = now - std::time::Duration::from_secs(LOOK_AGAIN_SECS);
+        let recent = now - std::time::Duration::from_secs(LOOK_AGAIN_SECS - 1);
+        assert!(!should_look_again(None, None, now));
+        assert!(!should_look_again(None, Some(old), now));
+        assert!(should_look_again(Some(Screen::External(0)), None, now));
+        assert!(!should_look_again(Some(Screen::External(0)), Some(recent), now));
+        assert!(should_look_again(Some(Screen::External(0)), Some(old), now));
     }
 }
 

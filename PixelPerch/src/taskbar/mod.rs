@@ -24,6 +24,7 @@ pub mod flyout;
 pub mod geometry;
 pub mod hide;
 pub mod icons;
+pub mod jumplist;
 pub mod layout;
 pub mod lang;
 pub mod lens;
@@ -61,7 +62,7 @@ use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTER
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS, TrackMouseEvent, VK_LWIN};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_WINDOW_HANDLE, HSHELL_GETMINRECT, HWND_BROADCAST, KillTimer, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterWindowMessageW, SPI_SETWORKAREA, SetTimer, WM_CLOSE, WM_SETTINGCHANGE, WM_LBUTTONUP, WM_MBUTTONUP,
+    DEVICE_NOTIFY_WINDOW_HANDLE, GA_ROOT, GetAncestor, HSHELL_GETMINRECT, HWND_BROADCAST, KillTimer, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterWindowMessageW, SPI_SETWORKAREA, SetTimer, WM_CLOSE, WM_SETTINGCHANGE, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
@@ -90,7 +91,7 @@ const SEARCH_GAP_DIP: f32 = 8.0;
 const TIMER_CLOCK: usize = 1;
 /// Drops flyouts once their closing fade is over.
 const TIMER_FADE: usize = 2;
-/// After Explorer came back: hides its taskbar again as it finishes starting.
+/// Rechecks Explorer briefly while it or the dock is starting.
 const TIMER_EXPLORER: usize = 5;
 /// The next frame of the icons growing or shrinking.
 const TIMER_LENS: usize = 7;
@@ -100,10 +101,6 @@ const TIMER_LOOK: usize = 8;
 const TIMER_SPACE: usize = 9;
 /// Looks for tray icons of an ended app (peekbar has 6 and 10).
 const TIMER_DEAD: usize = 11;
-/// Whether a flyout that lost the focus to a menu may stay up (#96).
-const TIMER_FLYOUT: usize = 17;
-/// How often that is looked at while it may.
-const FLYOUT_CHECK_MS: u32 = 400;
 /// A look at the keyboard language after switching it from the dock.
 const TIMER_LANG: usize = 12;
 /// The network button's speed, read again each second while it shows.
@@ -111,10 +108,12 @@ const TIMER_NET: usize = 14;
 /// A look at the keyboard language each second: Win+Space changes it
 /// without a reliable word from Windows (#37).
 const TIMER_LANG_WATCH: usize = 15;
-const LANG_WATCH_MS: u32 = 1000;
+const LANG_WATCH_MS: u32 = 300;
 const NET_MS: u32 = 1000;
 /// Each second, the network's speed that always shows.
 const TIMER_NET_LIVE: usize = 16;
+/// On the "^" flyout: looks whether an icon's menu is still open.
+const TIMER_TRAY_MENU: usize = 17;
 const LANG_MS: u32 = 300;
 const DEAD_MS: u32 = 1000;
 /// How many looks: a big app can take a few seconds to end.
@@ -159,6 +158,7 @@ fn same_bars(a: &TaskbarCfg, b: &TaskbarCfg) -> bool {
 /// Work queued while the host was busy.
 enum Deferred {
     Sync(Box<Config>, RenderDevice, EventSender),
+    KometScreen(Option<RectI>),
     Foreground,
     Displays,
     Shutdown,
@@ -181,7 +181,7 @@ enum Deferred {
     /// A window was cloaked or uncloaked.
     Window(isize),
     /// A flyout asked to close (its raw HWND).
-    Close(isize),
+    Close(isize, usize, isize),
     /// An app added, changed or removed a tray icon.
     Tray,
     /// Explorer made a taskbar (it restarted), or changed the work area.
@@ -206,6 +206,9 @@ thread_local! {
     static SHELL_MSG: Cell<u32> = const { Cell::new(0) };
     /// The notifications as last reported, for a dock started later.
     static NOTES: RefCell<Vec<NotifItem>> = const { RefCell::new(Vec::new()) };
+    /// The fullscreen monitor Komet opened from, while the launcher is up.
+    static KOMET_SCREEN: Cell<Option<RectI>> = const { Cell::new(None) };
+    static KOMET_WINDOWS_TRAY: RefCell<Option<explorer::RevealedTray>> = const { RefCell::new(None) };
     /// What Explorer broadcasts when it has made its taskbar.
     static CREATED_MSG: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 }
@@ -257,8 +260,8 @@ struct Host {
     watchdog: Option<Watchdog>,
     /// Windows' main taskbar window as last hidden: another one means
     /// Explorer restarted.
-    explorer: Option<isize>,
-    /// Looks left at a restarted Explorer (see `TIMER_EXPLORER`).
+    explorer: Option<HWND>,
+    /// Looks left while the taskbar settles (see `TIMER_EXPLORER`).
     explorer_looks: u32,
     /// Looks left for tray icons of an app End task ended.
     dead_looks: u32,
@@ -279,6 +282,8 @@ struct Host {
     battery: Option<(u8, bool)>,
     /// Windows' quick settings had focus as the battery was pressed.
     quick_was_open: bool,
+    /// Whether Windows' Search was open when its button was pressed.
+    search_was_open: bool,
     /// The network as its button last showed it.
     net: Net,
     /// The network's speed, while its popup shows.
@@ -297,11 +302,11 @@ struct Host {
     watching: Option<isize>,
     icons: icons::IconCache,
     flyout: Option<buttons::OpenFlyout>,
-    /// Until when a flyout that lost the focus stays up anyway: a menu
-    /// opened by a right click in it takes the focus for a moment (#96).
-    flyout_hold: Option<u64>,
-    /// The last flyout to close, and when (ms since boot).
-    last_close: Option<(flyout::FlyoutKind, u64)>,
+    /// The last flyout to close, which bar it was on, and when (ms since boot).
+    last_close: Option<(flyout::FlyoutKind, usize, u64)>,
+    /// When a right click went to an icon in the "^" flyout (ms since boot):
+    /// its menu is coming.
+    tray_menu: Option<u64>,
     /// Closed flyouts still fading out.
     fading: Vec<flyout::Flyout>,
     /// Receives apps' tray icons while ours replaces Windows' bar.
@@ -350,10 +355,37 @@ fn run(job: Deferred) {
         return;
     }
     enter(|slot| match job {
-        Deferred::Sync(cfg, dev, tx) => sync_slot(slot, &cfg, &dev, &tx),
-        Deferred::Foreground => slot.iter_mut().for_each(Host::on_foreground),
-        Deferred::Displays => slot.iter_mut().for_each(Host::on_displays_changed),
-        Deferred::Shutdown => drop(slot.take()),
+        Deferred::Sync(cfg, dev, tx) => {
+            if takes_over(&cfg.taskbar) {
+                drop(KOMET_WINDOWS_TRAY.take());
+            }
+            sync_slot(slot, &cfg, &dev, &tx);
+            sync_komet_windows_tray(slot.as_ref());
+        }
+        Deferred::KometScreen(screen) => {
+            if KOMET_SCREEN.replace(screen) != screen {
+                if let Some(host) = slot.as_mut() {
+                    host.refresh_hiding();
+                    if let Some(i) = host.komet_bar() {
+                        host.bars[i].raise();
+                    }
+                }
+                sync_komet_windows_tray(slot.as_ref());
+            }
+        }
+        Deferred::Foreground => {
+            slot.iter_mut().for_each(Host::on_foreground);
+            sync_komet_windows_tray(slot.as_ref());
+        }
+        Deferred::Displays => {
+            slot.iter_mut().for_each(Host::on_displays_changed);
+            sync_komet_windows_tray(slot.as_ref());
+        }
+        Deferred::Shutdown => {
+            KOMET_SCREEN.set(None);
+            drop(KOMET_WINDOWS_TRAY.take());
+            drop(slot.take());
+        }
         Deferred::Clock => slot.iter_mut().for_each(Host::tick),
         Deferred::AnimDone(key) => slot.iter_mut().for_each(|h| h.on_anim_done(key)),
         Deferred::Battery => slot.iter_mut().for_each(Host::refresh_battery),
@@ -361,13 +393,61 @@ fn run(job: Deferred) {
         Deferred::Sound(now) => slot.iter_mut().for_each(|h| h.refresh_sound(now)),
         Deferred::Shell(code, lp) => slot.iter_mut().for_each(|h| h.on_shell(code, lp)),
         Deferred::Window(w) => slot.iter_mut().for_each(|h| h.on_window(w)),
-        Deferred::Close(w) => slot.iter_mut().for_each(|h| h.on_close(w)),
+        Deferred::Close(w, reason, next) => slot.iter_mut().for_each(|h| h.on_close(w, reason, next)),
         Deferred::Tray => slot.iter_mut().for_each(Host::on_tray_changed),
-        Deferred::Explorer => slot.iter_mut().for_each(Host::check_explorer),
+        Deferred::Explorer => {
+            slot.iter_mut().for_each(Host::check_explorer);
+            sync_komet_windows_tray(slot.as_ref());
+        }
         Deferred::Notifications(all) => slot.iter_mut().for_each(|h| h.on_notifications(&all)),
         Deferred::Number(n, new) => slot.iter_mut().for_each(|h| h.on_number(n, new)),
         Deferred::Pins => slot.iter_mut().for_each(Host::on_windows_pins),
         Deferred::Net => slot.iter_mut().for_each(Host::on_net_changed),
+    });
+}
+
+/// Shows the current taskbar alongside Komet on a fullscreen monitor.
+pub fn set_komet_screen(screen: Option<RectI>) {
+    if KOMET_SCREEN.get() != screen || BUSY.get() {
+        run(Deferred::KometScreen(screen));
+    }
+}
+
+/// A click on the revealed bar should reach it before Komet hides the bar.
+pub fn komet_taskbar_hit(hwnd: HWND) -> bool {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.is_invalid() {
+        return false;
+    }
+    let native = KOMET_WINDOWS_TRAY.with(|tray| tray.try_borrow().is_ok_and(|t| t.as_ref().is_some_and(|t| t.hwnd == root)));
+    native || HOST.with(|host| {
+        let Ok(host) = host.try_borrow() else { return false };
+        let Some(host) = host.as_ref() else { return false };
+        host.komet_bar().is_some_and(|i| host.bars[i].hwnd == root)
+    })
+}
+
+fn sync_komet_windows_tray(host: Option<&Host>) {
+    let screen = KOMET_SCREEN.get().filter(|_| !host.is_some_and(|h| h.mode == Mode::Real));
+    KOMET_WINDOWS_TRAY.with_borrow_mut(|tray| {
+        if tray.as_ref().is_some_and(|current| Some(current.requested_screen) != screen || !current.is_alive()) {
+            drop(tray.take());
+        }
+        if let Some(current) = tray.as_mut() {
+            current.keep_visible();
+        } else if let Some(screen) = screen {
+            *tray = explorer::RevealedTray::open(screen);
+        }
+    });
+}
+
+fn keep_komet_windows_tray(hwnd: HWND) {
+    KOMET_WINDOWS_TRAY.with(|tray| {
+        if let Ok(mut tray) = tray.try_borrow_mut()
+            && let Some(current) = tray.as_mut().filter(|tray| tray.hwnd == hwnd)
+        {
+            current.keep_visible();
+        }
     });
 }
 
@@ -391,7 +471,15 @@ fn sync_slot(slot: &mut Option<Host>, cfg: &Config, dev: &RenderDevice, tx: &Eve
         }
         h.set_theme(cfg.active_theme());
         h.lang = shown_lang(h.cfg.language);
+        if let Some(tray) = &h.tray {
+            tray.show_own_icon(cfg.general.show_tray_icon);
+        }
         h.refresh_tray();
+        if h.flyout.as_ref().is_some_and(|f| f.flyout.kind == flyout::FlyoutKind::TrayOverflow && !h.bar_has_tray(f.bar)) {
+            h.close_flyout();
+        } else {
+            h.refresh_overflow();
+        }
         h.arm_live_speed();
         h.redraw_all();
         h.keep_space();
@@ -429,15 +517,14 @@ pub fn on_foreground() {
     run(Deferred::Foreground);
 }
 
-/// Komet's launcher opened: the dock comes out with it, as with Windows' own
-/// Start menu (its window is in front, so the usual look finds it).
-pub fn on_komet_opened() {
-    run(Deferred::Foreground);
-}
-
 /// Monitors were added, removed, moved or rescaled.
 pub fn on_displays_changed() {
     run(Deferred::Displays);
+}
+
+/// The overlay also receives TaskbarCreated when PixelPerch is elevated.
+pub fn on_taskbar_created() {
+    run(Deferred::Explorer);
 }
 
 /// Takes the bars down and gives Windows' taskbar back.
@@ -500,7 +587,7 @@ pub fn route(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             return Some(LRESULT(0));
         }
         if msg == WM_CLOSE {
-            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Close(hwnd.0 as isize)));
+            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Close(hwnd.0 as isize, wp.0, lp.0)));
             return Some(LRESULT(0));
         }
         return None;
@@ -530,7 +617,7 @@ impl Host {
             marker: None,
             keeper: None,
             watchdog: None,
-            explorer: None,
+            explorer: explorer::explorer_main_tray(),
             explorer_looks: 0,
             dead_looks: 0,
             work_guard: workarea::Guard::default(),
@@ -542,6 +629,7 @@ impl Host {
             lang: shown_lang(cfg.taskbar.language),
             battery: crate::controls::system::battery(),
             quick_was_open: false,
+            search_was_open: false,
             net: net::link(),
             speed: None,
             live: None,
@@ -552,8 +640,8 @@ impl Host {
             watching: None,
             icons: icons::IconCache::default(),
             flyout: None,
-            flyout_hold: None,
             last_close: None,
+            tray_menu: None,
             fading: Vec::new(),
             tray: None,
             tray_view: traybar::TrayView::default(),
@@ -572,11 +660,10 @@ impl Host {
             // The watchdog first: from the moment Windows' bar is hidden,
             // something outside this process can put it back.
             h.watchdog = watchdog::spawn().map_err(|e| log::debug(&format!("taskbar: {e}"))).ok();
-            h.marker = explorer::hide().map_err(|e| log::debug(&format!("taskbar: {e}"))).ok();
-            // Only with a marker: without one nothing could bring it back.
-            h.keeper = h.marker.and_then(|_| explorer::Keeper::start());
+            if let Some(main) = h.explorer {
+                h.hide_windows_taskbar(main);
+            }
         }
-        h.explorer = explorer::explorer_main_tray().map(|t| t.0 as isize);
         h.add_bars(geometry::wanted_monitors(&monitors::enumerate(), h.cfg.monitors));
         if h.bars.is_empty() {
             log::debug("taskbar: no bar could be created; leaving Windows' taskbar as it was");
@@ -592,7 +679,10 @@ impl Host {
         log::debug(&format!("taskbar: watching windows, {} buttons", h.tasks.groups().len()));
         // A preview shows the real icons too: everything still reaches
         // Windows' own bar.
-        h.start_tray();
+        h.start_tray(cfg.general.show_tray_icon);
+        if mode == Mode::Real {
+            h.watch_explorer_startup();
+        }
         NOTES.with_borrow(|n| h.badges.update(n));
         h.redraw_all();
         h.refresh_hiding();
@@ -604,10 +694,12 @@ impl Host {
 
     /// Starts receiving tray icons, then asks running apps to add theirs
     /// again (as when Explorer restarts).
-    fn start_tray(&mut self) {
+    fn start_tray(&mut self, show_own_icon: bool) {
         match tray::host::TrayHost::start(self.tx.clone()) {
             Ok(t) => {
+                t.show_own_icon(show_own_icon);
                 self.tray = Some(t);
+                self.refresh_tray();
                 self.place_tray();
                 unsafe {
                     let _ = PostMessageW(Some(HWND_BROADCAST), CREATED_MSG.with(|m| *m), WPARAM(0), LPARAM(0));
@@ -636,9 +728,7 @@ impl Host {
             // On every screen's dock.
             return self.redraw_all();
         }
-        if let Some(i) = self.tray_bar() {
-            self.redraw(i);
-        }
+        self.redraw_tray_bars();
     }
 
     fn add_bars(&mut self, mons: Vec<MonitorInfo>) {
@@ -688,34 +778,49 @@ impl Host {
         }
     }
 
-    /// Hides Explorer's taskbar again when it restarted (it then made a new
-    /// one), and keeps the space it held free.
-    fn check_explorer(&mut self) {
-        let now = explorer::explorer_main_tray().map(|t| t.0 as isize);
-        if now.is_some() && now != self.explorer {
-            log::debug("taskbar: Explorer restarted");
-            self.explorer = now;
+    fn hide_windows_taskbar(&mut self, main: HWND) {
+        match explorer::hide(main) {
+            Ok(marker) => {
+                self.marker = Some(marker);
+                self.keeper = explorer::Keeper::start(main);
+            }
+            Err(e) => log::debug(&format!("taskbar: {e}")),
+        }
+    }
+
+    fn watch_explorer_startup(&mut self) {
+        if let Some(b) = self.bars.first() {
             self.explorer_looks = EXPLORER_LOOKS;
+            unsafe { SetTimer(Some(b.hwnd), TIMER_EXPLORER, EXPLORER_MS, None); }
+        }
+    }
+
+    /// Keeps Explorer's taskbar hidden, including while Explorer starts up.
+    fn check_explorer(&mut self) {
+        let now = explorer::explorer_main_tray();
+        let changed = now.is_some() && now != self.explorer;
+        self.explorer = now;
+        if changed {
+            log::debug("taskbar: Explorer restarted");
+            self.keeper = None;
             // The app bars it kept went with the old one.
             for b in &mut self.bars {
                 if b.appbar.take().is_some() {
                     appbar::remove(b.hwnd);
                 }
             }
-            // The marker on disk still says what to put back.
-            if self.mode == Mode::Real {
-                let hidden = explorer::hide().map_err(|e| log::debug(&format!("taskbar: {e}"))).ok();
-                self.keeper = hidden.and_then(|_| explorer::Keeper::start());
+            self.watch_explorer_startup();
+        }
+        if self.mode == Mode::Real && let Some(main) = now {
+            if changed || self.marker.is_none() {
+                self.hide_windows_taskbar(main);
+            } else {
+                explorer::rehide();
             }
-            if let Some(t) = &self.tray {
-                t.ensure_first();
-                t.adopt_missing_later();
-            }
-            if let Some(b) = self.bars.first() {
-                unsafe {
-                    SetTimer(Some(b.hwnd), TIMER_EXPLORER, EXPLORER_MS, None);
-                }
-            }
+        }
+        if changed && let Some(t) = &self.tray {
+            t.ensure_first();
+            t.adopt_missing_later();
         }
         self.keep_space();
     }
@@ -738,7 +843,7 @@ impl Host {
         self.sweep_tray();
     }
 
-    /// A restarted Explorer shows its taskbar at some point while starting.
+    /// Explorer can show its taskbar after the first attempt to hide it.
     fn on_explorer_timer(&mut self, hwnd: HWND) {
         self.explorer_looks = self.explorer_looks.saturating_sub(1);
         if self.explorer_looks == 0 {
@@ -746,13 +851,10 @@ impl Host {
                 let _ = KillTimer(Some(hwnd), TIMER_EXPLORER);
             }
         }
-        if self.mode == Mode::Real {
-            explorer::rehide();
-        }
         if let Some(t) = &self.tray {
             t.ensure_first();
         }
-        self.keep_space();
+        self.check_explorer();
     }
 
     fn set_theme(&mut self, t: &Theme) {
@@ -797,8 +899,8 @@ impl Host {
         }
         let scene = self.scene(i);
         self.bars[i].draw(&self.dev, &self.text, &self.theme, scene);
-        if self.tray_bar() == Some(i) {
-            self.publish_tray_rects();
+        if self.main_bar() == Some(i) {
+            self.publish_tray_rects_for(Some(i));
         }
     }
 
@@ -855,6 +957,7 @@ impl Host {
 
     /// Redraws only when the speaker's glyph would change.
     fn refresh_sound(&mut self, now: Option<(f32, bool)>) {
+        self.update_sound_tip(now);
         let now = match now {
             Some((level, muted)) => Some(Sound::of(level, muted)),
             None => speaker(),
@@ -895,10 +998,7 @@ impl Host {
     }
 
     fn on_foreground(&mut self) {
-        // Explorer can show its bar again (e.g. around the Start menu).
-        if self.mode == Mode::Real {
-            explorer::rehide();
-        }
+        self.update_tray_focus();
         if let Some(t) = &self.tray {
             t.ensure_first();
         }
@@ -1186,9 +1286,13 @@ impl Host {
     }
 
     /// A flyout asked to close (while the host was busy).
-    fn on_close(&mut self, w: isize) {
+    fn on_close(&mut self, w: isize, reason: usize, next: isize) {
         if self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == w) {
-            self.close_flyout();
+            if reason == flyout::CLOSE_ON_BLUR {
+                self.on_flyout_left(next);
+            } else {
+                self.close_flyout();
+            }
         }
     }
 
@@ -1230,6 +1334,7 @@ impl Host {
                 self.end_press();
             }
             WM_TIMER if wp.0 == TIMER_LOOK => self.on_look_timer(hwnd),
+            WM_TIMER if wp.0 == traybar::TIMER_TRAY_RESTORE => self.finish_tray_restore(hwnd),
             WM_TIMER if wp.0 == TIMER_EXPLORER => self.on_explorer_timer(hwnd),
             WM_TIMER if wp.0 == TIMER_DEAD => self.on_dead_timer(hwnd),
             WM_TIMER if wp.0 == TIMER_LANG_WATCH => self.refresh_lang(),
@@ -1247,13 +1352,13 @@ impl Host {
             }
             WM_TIMER if wp.0 == tuck::TIMER_EDGE => self.on_edge_timer(i),
             WM_TIMER if wp.0 == tuck::TIMER_AWAY => self.on_away_timer(i),
-            WM_TIMER if wp.0 == TIMER_FLYOUT => self.on_flyout_check(),
             WM_MOUSEMOVE if self.bars[i].hiding.place() != Place::Out => self.on_edge_touch(i),
             // Clicks on the edge aren't clicks on the tucked dock's buttons.
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONUP | WM_RBUTTONUP if self.bars[i].hiding.place() != Place::Out => {}
             WM_LBUTTONDOWN => {
                 let (x, y) = point(lp);
                 self.quick_was_open = matches!(self.bars[i].hit(x, y), Some(BarHit::Battery | BarHit::Quick | BarHit::Sound)) && quick::is_open();
+                self.search_was_open = self.bars[i].hit(x, y) == Some(BarHit::Search) && winwatch::search_is_open();
                 self.on_press(i, x, y);
             }
             WM_MOUSEMOVE => {
@@ -1274,14 +1379,14 @@ impl Host {
             WM_LBUTTONDBLCLK => {
                 let (x, y) = point(lp);
                 if let Some(BarHit::Tray(k)) = self.bars[i].hit(x, y) {
-                    self.click_tray(k, msg);
+                    self.click_tray(i, k, msg);
                 }
             }
             WM_LBUTTONUP => {
                 self.tip.hide();
                 let (x, y) = point(lp);
                 match self.bars[i].hit(x, y) {
-                    Some(BarHit::Tray(k)) => self.click_tray(k, msg),
+                    Some(BarHit::Tray(k)) => self.click_tray(i, k, msg),
                     Some(BarHit::Chevron) => self.toggle_overflow(i),
                     Some(h @ BarHit::Task(g)) => {
                         let anchor = self.bars[i].part_on_screen(h);
@@ -1290,6 +1395,7 @@ impl Host {
                     Some(BarHit::More) => self.more_menu(i),
                     Some(BarHit::Lang) => self.lang_menu(i),
                     Some(BarHit::Net) => self.toggle_speed(i),
+                    Some(BarHit::Search) if self.search_was_open => winwatch::close_search(),
                     Some(h) => click(h, &self.tx, self.cfg.battery, self.quick_was_open),
                     None => {}
                 }
@@ -1310,7 +1416,7 @@ impl Host {
                 match right_menu(self.bars[i].hit(x, y)) {
                     RightMenu::WinX => send_keys(&WIN_X),
                     RightMenu::Task(g) => self.task_menu(i, g),
-                    RightMenu::Tray(k) => self.click_tray(k, msg),
+                    RightMenu::Tray(k) => self.click_tray(i, k, msg),
                     RightMenu::Nothing => {}
                     RightMenu::Dock => self.dock_menu(i, x, y),
                 }
@@ -1388,9 +1494,11 @@ fn shown_lang(on: bool) -> Option<lang::LangLabel> {
 fn click(h: BarHit, tx: &EventSender, battery: BatteryOpens, quick_was_open: bool) {
     let win = VK_LWIN.0;
     match h {
-        // Komet takes the Start menu's place when the option is on.
-        BarHit::Start if crate::komet::enabled() => crate::komet::open(),
-        BarHit::Start => send_keys(&[win]),
+        BarHit::Start => {
+            if !crate::komet::window::start_button() {
+                send_keys(&[win]);
+            }
+        }
         BarHit::Search => winwatch::open_search(),
         BarHit::Clock => send_keys(&[win, u16::from(b'N')]),
         BarHit::Desktop => send_keys(&[win, u16::from(b'D')]),
@@ -1435,13 +1543,55 @@ impl Drop for Host {
 mod tests {
     use super::*;
 
+    /// A preview dock goes from edge to edge in every shape (#108). A crash
+    /// ends the test run. Run: cargo test live_the_dock_changes_edges -- --ignored
+    #[test]
+    #[ignore = "shows docks on screen for a while"]
+    fn live_the_dock_changes_edges() {
+        use crate::config::BarEdge::{Bottom, Left, Right, Top};
+        use crate::config::BarShape;
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+        let pump = |ms| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let mut m = MSG::default();
+            while std::time::Instant::now() < until {
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let _queue = crate::ui_thread().unwrap();
+        let dev = RenderDevice::new().unwrap();
+        let (tx, _rx) = EventSender::new(HWND::default());
+        let mut cfg = Config::default();
+        cfg.taskbar.preview = true;
+        for shape in [BarShape::Notch, BarShape::Island] {
+            for hide in [false, true] {
+                for (n, edge) in [Top, Bottom, Left, Top, Right, Top, Bottom].into_iter().enumerate() {
+                    cfg.taskbar = TaskbarCfg { shape, edge, autohide: hide, ..cfg.taskbar.clone() };
+                    sync(&cfg, &dev, &tx);
+                    // Also changed again before it has settled.
+                    pump(if n % 2 == 0 { 40 } else { 500 });
+                    assert!(HOST.with_borrow(|h| h.as_ref().is_some_and(|h| !h.bars.is_empty())), "{shape:?} {edge:?}");
+                }
+            }
+        }
+        shutdown();
+    }
+
     #[test]
     fn the_dock_timers_never_share_an_id() {
-        let ids = [TIMER_CLOCK, TIMER_FADE, TIMER_EXPLORER, TIMER_LENS, TIMER_LOOK, TIMER_SPACE, TIMER_DEAD, TIMER_LANG, TIMER_NET, TIMER_LANG_WATCH, TIMER_NET_LIVE];
+        let ids = [TIMER_CLOCK, TIMER_FADE, TIMER_EXPLORER, TIMER_LENS, TIMER_LOOK, TIMER_SPACE, TIMER_DEAD, TIMER_LANG, TIMER_NET,
+            TIMER_LANG_WATCH, TIMER_NET_LIVE, TIMER_TRAY_MENU, traybar::TIMER_TRAY_RESTORE];
         let mut seen = std::collections::HashSet::new();
         assert!(ids.iter().all(|i| seen.insert(*i)), "{ids:?}");
-        // Win+Space changes it without a reliable word from Windows (#37).
-        assert!(LANG_WATCH_MS <= 1000);
+        // Win+Space changes it without a reliable word from Windows (#37),
+        // and it should show at once (#60).
+        assert!(LANG_WATCH_MS <= 300);
     }
 
     #[test]

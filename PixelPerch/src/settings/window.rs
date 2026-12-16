@@ -43,6 +43,7 @@ use crate::config::{self, Config, Rgba, Theme};
 use crate::i18n::{tr, trf};
 use crate::layout::RectF;
 use crate::log;
+use crate::komet::{data::Material, ui::Action as KometAction, window as komet};
 use crate::render::device::RenderDevice;
 use crate::update::Status;
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
@@ -50,9 +51,7 @@ use crate::ui::touch;
 
 const CLASS: PCWSTR = w!("PixelPerchSettings");
 const START_W: f32 = 940.0;
-/// Tall enough for every page in the sidebar, with the Support link under
-/// them; the pages grew with the Start menu's.
-const START_H: f32 = 700.0;
+const START_H: f32 = 660.0;
 const MIN_W: f32 = 780.0;
 const MIN_H: f32 = 520.0;
 const SIDEBAR_W: f32 = 236.0;
@@ -114,7 +113,13 @@ enum Hit {
     InstallUpdate,
     Cal(CalHit),
     Apps(AppsHit),
+    OpenKomet,
+    Komet(KometAction),
+    KometText(&'static str, RectF),
 }
+
+const KOMET_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 31;
+const KOMET_EDIT: u32 = KOMET_CHANGED + 1;
 
 /// Looks again while a calendar link is being checked.
 const TIMER_CHECK: usize = 1;
@@ -139,6 +144,7 @@ struct Win {
     /// Windows will say when the mouse leaves.
     tracking: bool,
     scale: f32,
+    komet_edit: Option<(HWND, &'static str)>,
 }
 
 /// What the window shows, and everything needed to draw it.
@@ -183,6 +189,13 @@ pub fn open(dev: &RenderDevice) {
 pub fn refresh() {
     if let Some(w) = state(HWND(OPEN.get() as *mut _)) {
         w.redraw();
+    }
+}
+
+pub fn komet_changed() {
+    let hwnd = HWND(OPEN.get() as _);
+    if !hwnd.is_invalid() {
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), KOMET_CHANGED, WPARAM(0), LPARAM(0)); }
     }
 }
 
@@ -328,12 +341,18 @@ impl Win {
             finger: None,
             tracking: false,
             scale,
+            komet_edit: None,
         })
     }
 
     fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_SIZE => self.layout(),
+            KOMET_CHANGED if self.view.pages[self.view.page].title == "Komet" => self.redraw(),
+            KOMET_EDIT => self.finish_komet_edit(wparam.0 != 0, lparam.0),
+            WM_SIZE => {
+                self.cancel_komet_edit();
+                self.layout();
+            }
             WM_DPICHANGED => {
                 self.scale = (wparam.0 & 0xFFFF) as f32 / 96.0;
                 let r = unsafe { &*(lparam.0 as *const RECT) };
@@ -408,6 +427,7 @@ impl Win {
             }
             WM_MOUSELEAVE => self.on_leave(),
             WM_MOUSEWHEEL => {
+                self.cancel_komet_edit();
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 self.view.scroll -= delta / 120.0 * WHEEL_STEP;
                 self.redraw();
@@ -540,12 +560,16 @@ impl Win {
     }
 
     fn on_down(&mut self, (x, y): (f32, f32)) {
+        self.cancel_komet_edit();
         let Some(hit) = self.hit_at((x, y)) else {
             return;
         };
         match hit {
             Hit::Nav(i) => {
                 self.view.page = i;
+                if self.view.pages[i].title == "Komet" {
+                    komet::load_settings();
+                }
                 self.view.scroll = 0.0;
                 self.view.apps_said = None;
                 if self.view.pages[i].rows.iter().any(|r| matches!(r.control, Control::AiAdd)) {
@@ -597,6 +621,15 @@ impl Win {
             }
             Hit::Cal(h) => self.on_calendar(h),
             Hit::Apps(h) => self.on_apps(h),
+            Hit::OpenKomet => komet::open(),
+            Hit::Komet(KometAction::ColorTheme) => {
+                let settings = komet::settings(&self.view.cfg.komet);
+                if let Some(theme) = super::komet::pick_theme(self.hwnd, &settings) {
+                    komet::change_theme(theme);
+                }
+            }
+            Hit::Komet(action) => komet::change_setting(action, None),
+            Hit::KometText(key, rect) => self.begin_komet_edit(key, rect),
         }
         self.redraw();
     }
@@ -651,7 +684,7 @@ impl Win {
 
     fn on_drag(&mut self, x: f32) {
         let Some((i, track, _)) = self.view.drag else { return };
-        let Some((_, _, min, max, step)) = self.view.slider_of(i) else { return };
+        let Some((min, max, step)) = self.view.slider_range(i) else { return };
         let v = slider_value((x - track.x) / track.w, min, max, step);
         self.view.drag = Some((i, track, v));
         self.redraw();
@@ -668,6 +701,46 @@ impl Win {
         let Some((i, _, v)) = drag else { return };
         if let Some((t, k, _, _, step)) = self.view.slider_of(i) {
             self.write(t, k, &slider_toml(v, step));
+        } else if let Control::Komet(action) = self.view.pages[self.view.page].rows[i].control {
+            komet::change_setting(action, Some(v.round() as u32));
+        }
+        self.redraw();
+    }
+
+    fn begin_komet_edit(&mut self, key: &'static str, rect: RectF) {
+        let config = komet::config(&self.view.cfg.komet);
+        let text = super::komet::text_value(key, &config);
+        match super::komet::edit(self.hwnd, rect, self.scale, &text, KOMET_EDIT) {
+            Ok(hwnd) => self.komet_edit = Some((hwnd, key)),
+            Err(error) => log::debug(&format!("Komet settings: {error}")),
+        }
+    }
+
+    fn cancel_komet_edit(&mut self) {
+        if let Some((hwnd, _)) = self.komet_edit.take() {
+            unsafe { let _ = DestroyWindow(hwnd); }
+        }
+    }
+
+    fn finish_komet_edit(&mut self, save: bool, source: isize) {
+        let Some((hwnd, key)) = self.komet_edit.filter(|(h, _)| h.0 as isize == source) else { return };
+        let text = super::komet::read_edit(hwnd);
+        if save && key == "shortcut" && !komet::shortcut_valid(text.trim()) {
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MessageBoxW};
+                MessageBoxW(Some(self.hwnd), &HSTRING::from(tr("Enter Win or a shortcut such as Ctrl+Alt+Space.")), w!("Komet"), MB_ICONWARNING);
+            }
+            return;
+        }
+        self.cancel_komet_edit();
+        if save {
+            let value = if key == "shortcut" {
+                toml_string(text.trim())
+            } else {
+                let paths: Vec<String> = crate::komet::data::parse_paths(&text).into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                toml_array(&paths)
+            };
+            self.write("komet", key, &value);
         }
         self.redraw();
     }
@@ -691,6 +764,9 @@ impl Win {
                 if crate::i18n::apply(&c.general.language) {
                     self.retitle();
                 }
+                if table == "komet" {
+                    komet::apply_options(&c.komet);
+                }
                 self.view.cfg = c;
             }
             Err(e) => log::debug(&format!("settings: {e}")),
@@ -711,8 +787,9 @@ impl View {
 
     fn draw_sidebar(&self, p: &mut Painter, h: f32, hits: &mut Vec<(RectF, Hit)>) {
         draw_brand(p);
+        let step = nav_step(h, self.pages.len());
         for (i, page) in self.pages.iter().enumerate() {
-            let r = RectF { x: NAV_X, y: NAV_TOP + i as f32 * NAV_STEP, w: SIDEBAR_W - 2.0 * NAV_X, h: NAV_H };
+            let r = RectF { x: NAV_X, y: NAV_TOP + i as f32 * step, w: SIDEBAR_W - 2.0 * NAV_X, h: step - (NAV_STEP - NAV_H) };
             self.draw_nav(p, r, page, i == self.page);
             hits.push((r, Hit::Nav(i)));
         }
@@ -764,6 +841,7 @@ impl View {
 
     fn draw_page(&self, p: &mut Painter, area: RectF, hits: &mut Vec<(RectF, Hit)>) {
         let page = &self.pages[self.page];
+        let komet = (page.title == "Komet").then(|| komet::settings(&self.cfg.komet));
         let (x, w) = (area.x + PAD, self.content_w());
         draw_head(p, page, x, w);
         let view = RectF { x: area.x, y: TOP, w: area.w, h: area.h - TOP };
@@ -794,7 +872,7 @@ impl View {
                 if page.rows[i].control.flips() {
                     widgets::card_lit(p, c, self.ptr.look(r));
                 }
-                self.draw_row(p, r, i, &page.rows[i], hits);
+                self.draw_row(p, r, i, &page.rows[i], komet.as_ref(), hits);
             }
         }
         p.pop_clip();
@@ -829,6 +907,8 @@ impl View {
             }
             Control::Choice { options, .. } => widgets::segments_width(p, &labels(options)),
             Control::Slider { .. } => SLIDER_W + VALUE_W,
+            Control::Komet(action) if action.limits().is_some() => SLIDER_W + VALUE_W,
+            Control::Komet(_) | Control::KometText(_) | Control::KometLauncher => 156.0,
             _ => 0.0,
         }
     }
@@ -846,10 +926,14 @@ impl View {
         }
     }
 
-    fn draw_row(&self, p: &mut Painter, r: RectF, i: usize, row: &Row, hits: &mut Vec<(RectF, Hit)>) {
+    fn draw_row(&self, p: &mut Painter, r: RectF, i: usize, row: &Row, komet_settings: Option<&komet::Settings>, hits: &mut Vec<(RectF, Hit)>) {
         // A switch's whole card is pressed to flip it, so the whole card lights up.
         let look = if row.control.flips() { self.ptr.look(r) } else { Look::Idle };
-        self.draw_label(p, r, row);
+        let label = match (&row.control, komet_settings) {
+            (Control::Komet(action), Some(s)) => action.label(&s.config),
+            _ => tr(row.label),
+        };
+        self.draw_label(p, r, row, label);
         let cy = r.y + r.h / 2.0;
         let right = r.x + r.w - INSET;
         match &row.control {
@@ -873,7 +957,44 @@ impl View {
                 let segs = widgets::segments(p, &self.ptr, x, cy, &names, chosen);
                 hits.extend(segs.into_iter().zip(options.iter()).map(|(s, (v, _))| (s, Hit::Choice(table, key, v))));
             }
-            Control::Slider { .. } => self.draw_slider(p, right, cy, i, row, hits),
+            Control::Slider { min, max, step, unit, get, .. } => self.draw_slider(p, (right, cy), i, (*min, *max, *step, unit), get(&self.cfg), hits),
+            Control::KometLauncher => hits.push((self.right_button(p, right, cy, tr("Open Komet")), Hit::OpenKomet)),
+            Control::KometText(key) => {
+                if let Some(s) = komet_settings {
+                    let value = super::komet::text_value(key, &s.config);
+                    let rect = self.right_button(p, right, cy, if value.is_empty() { tr("Edit") } else { &value });
+                    hits.push((rect, Hit::KometText(key, rect)));
+                }
+            }
+            Control::Komet(action) => {
+                if let Some(s) = komet_settings {
+                    if let (Some((min, max)), Some(value)) = (action.limits(), komet::preference(&s.appearance, *action)) {
+                        let unit = match action {
+                            KometAction::Width | KometAction::Input => "",
+                            KometAction::MeteorDuration => " ms",
+                            _ => "%",
+                        };
+                        self.draw_slider(p, (right, cy), i, (min as f32, max as f32, 1.0, unit), value as f32, hits);
+                    } else if *action == KometAction::ColorTheme {
+                        let label = komet::theme_label(&s.config, s.appearance.color_theme);
+                        hits.push((self.right_button(p, right, cy, label), Hit::Komet(*action)));
+                    } else {
+                        let on = match action {
+                            KometAction::Mode => s.appearance.material == Material::Glass,
+                            KometAction::Beam => s.appearance.shine,
+                            KometAction::ShowClock => s.appearance.show_clock,
+                            KometAction::Autostart => s.autostart,
+                            KometAction::Admin => s.admin_on,
+                            _ => false,
+                        };
+                        widgets::switch_at(p, right, cy, if on { 1.0 } else { 0.0 }, self.ptr.look(r));
+                        widgets::switch_words(p, right, cy, tr(if on { "On" } else { "Off" }));
+                        if !s.pending || !matches!(action, KometAction::Autostart | KometAction::Admin) {
+                            hits.push((r, Hit::Komet(*action)));
+                        }
+                    }
+                }
+            }
             Control::Themes => self.draw_themes(p, r, hits),
             Control::Muted => {
                 let hint = tr("None. Use the bell-off button on a notification to mute its app.");
@@ -904,32 +1025,39 @@ impl View {
     }
 
     /// The row's name, and what it does under it; a block's sit at its top.
-    fn draw_label(&self, p: &mut Painter, r: RectF, row: &Row) {
+    fn draw_label(&self, p: &mut Painter, r: RectF, row: &Row, label: &str) {
         let room = self.control_w(p, row);
         let w = r.w - 2.0 * INSET - if room > 0.0 { room + 16.0 } else { 0.0 };
         let has_desc = !row.desc.is_empty();
         let top = if row.control.is_block() || has_desc { r.y + 12.0 } else { r.y + (r.h - 20.0) / 2.0 };
-        let label = TextStyle { size: 14.0, color: WHITE, ..TextStyle::default() };
-        p.text(tr(row.label), RectF { x: r.x + INSET, y: top, w, h: 20.0 }, &label);
+        let style = TextStyle { size: 14.0, color: WHITE, ..TextStyle::default() };
+        p.text(label, RectF { x: r.x + INSET, y: top, w, h: 20.0 }, &style);
         if has_desc {
             let d = TextStyle { size: 12.0, color: faint(0xA8), ..TextStyle::default() };
             p.text(tr(row.desc), RectF { x: r.x + INSET, y: top + 21.0, w, h: 18.0 }, &d);
         }
     }
 
-    fn draw_slider(&self, p: &mut Painter, right: f32, cy: f32, i: usize, row: &Row, hits: &mut Vec<(RectF, Hit)>) {
-        let Control::Slider { min, max, step, unit, get, .. } = &row.control else { return };
+    fn right_button(&self, p: &mut Painter, right: f32, cy: f32, label: &str) -> RectF {
+        let r = RectF { x: right - 156.0, y: cy - 14.0, w: 156.0, h: 28.0 };
+        p.round_rect(r, R_CONTROL, lit(0x18, self.ptr.look(r)));
+        let st = TextStyle { size: 13.0, align: Align::Center, ..TextStyle::default() };
+        p.text(label, RectF { x: r.x + 6.0, w: r.w - 12.0, ..r }, &st);
+        r
+    }
+
+    fn draw_slider(&self, p: &mut Painter, (right, cy): (f32, f32), i: usize, (min, max, step, unit): (f32, f32, f32, &str), current: f32, hits: &mut Vec<(RectF, Hit)>) {
         let dragged = matches!(self.drag, Some((di, _, _)) if di == i);
         let v = match self.drag {
             Some((di, _, dv)) if di == i => dv,
-            _ => get(&self.cfg),
+            _ => current,
         };
         let track = RectF { x: right - SLIDER_W, y: cy - 10.0, w: SLIDER_W, h: 20.0 };
         let hit = RectF { x: track.x - 10.0, y: cy - 14.0, w: track.w + 20.0, h: 28.0 };
         let look = if dragged { Look::Pressed } else { self.ptr.look(hit) };
         widgets::slider(p, track, (v - min) / (max - min), look);
         let st = TextStyle { size: 12.0, color: faint(0xC8), align: Align::Right, mono: true, ..TextStyle::default() };
-        p.text(&format!("{}{unit}", slider_toml(v, *step)), RectF { x: track.x - VALUE_W, y: cy - 9.0, w: VALUE_W - 16.0, h: 18.0 }, &st);
+        p.text(&format!("{}{unit}", slider_toml(v, step)), RectF { x: track.x - VALUE_W, y: cy - 9.0, w: VALUE_W - 16.0, h: 18.0 }, &st);
         hits.push((hit, Hit::Slider(i, track)));
     }
 
@@ -1006,6 +1134,13 @@ impl View {
             _ => None,
         }
     }
+
+    fn slider_range(&self, i: usize) -> Option<(f32, f32, f32)> {
+        if let Control::Komet(action) = self.pages[self.page].rows.get(i)?.control {
+            return action.limits().map(|(min, max)| (min as f32, max as f32, 1.0));
+        }
+        self.slider_of(i).map(|(_, _, min, max, step)| (min, max, step))
+    }
 }
 
 /// A tiny island as the logo, the app's name and "Settings".
@@ -1013,8 +1148,14 @@ impl View {
 /// clear of the pages above it; otherwise only the About card has it.
 fn support_spot(h: f32, pages: usize) -> Option<RectF> {
     let y = h - SUPPORT_FOOT - NAV_H;
-    let below_pages = NAV_TOP + pages as f32 * NAV_STEP;
+    // Leave the support link visible at the usual size after adding Komet.
+    let below_pages = NAV_TOP + pages.saturating_sub(1) as f32 * NAV_STEP;
     (y >= below_pages).then_some(RectF { x: NAV_X, y, w: SIDEBAR_W - 2.0 * NAV_X, h: NAV_H })
+}
+
+fn nav_step(h: f32, pages: usize) -> f32 {
+    let bottom = support_spot(h, pages).map_or(h, |r| r.y);
+    ((bottom - NAV_TOP - 4.0) / pages as f32).clamp(22.0, NAV_STEP)
 }
 
 /// A sidebar line, as Windows' navigation draws it: lit under the pointer;
@@ -1265,7 +1406,7 @@ mod tests {
     fn support_sits_at_the_sidebar_foot_only_when_it_fits_under_the_pages() {
         let n = pages().len();
         let r = support_spot(H, n).expect("room at the first size");
-        assert!(r.y >= NAV_TOP + n as f32 * NAV_STEP, "under the last page");
+        assert!(r.y >= NAV_TOP + n as f32 * nav_step(H, n), "under the last page");
         assert!(r.y + r.h <= H, "inside the window");
         assert_eq!(support_spot(NAV_TOP + n as f32 * NAV_STEP, n), None, "no room, no link");
     }
@@ -1306,7 +1447,7 @@ mod tests {
     #[ignore]
     fn picture_settings_languages() {
         use crate::i18n::{Lang, set};
-        for (lang, name) in [(Lang::Ja, "ja"), (Lang::Hi, "hi"), (Lang::De, "de"), (Lang::Ru, "ru"), (Lang::ZhCn, "zh"), (Lang::Ko, "ko")] {
+        for (lang, name) in [(Lang::Ja, "ja"), (Lang::Hi, "hi"), (Lang::De, "de"), (Lang::Ru, "ru"), (Lang::ZhCn, "zh"), (Lang::Ko, "ko"), (Lang::Es, "es")] {
             set(lang);
             drawn(&format!("settings-taskbar-{name}"), &view("Taskbar", Pointer::default()));
         }

@@ -15,22 +15,23 @@ use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND,
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    ChangeWindowMessageFilterEx, CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
     GetPropW, GetWindowThreadProcessId, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetPropW, SetWindowPos, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_USER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW,
+    MSGFLT_ALLOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_USER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use super::parse::{NIF_ICON, NIM_ADD, TrayId, TrayMsg, parse_icon_query, parse_tray};
+use super::parse::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, TrayId, TrayMsg, parse_icon_query, parse_tray};
 use super::store::{TrayIcon, TrayStore};
 use super::{held, settings};
 use super::wide_handle;
-use crate::events::{AppEvent, EventSender};
+use crate::events::{AppEvent, EventSender, WM_APP_TRAY};
 use crate::layout::RectI;
 use crate::log;
 use crate::taskbar::explorer;
+use crate::window::tray::{ICON_ID, ICON_TIP, notification_icon};
 
 /// An icon's picture: our own copy, destroyed with the last reference.
 #[derive(Debug)]
@@ -66,6 +67,13 @@ struct Shared {
     /// Set by `stop`; any other `WM_CLOSE` is not ours to act on.
     stopping: AtomicBool,
     tx: EventSender,
+}
+
+impl Shared {
+    fn own_icon_id(&self) -> Option<TrayId> {
+        let hwnd = self.tx.hwnd();
+        (!hwnd.is_invalid()).then_some(TrayId::Window(hwnd.0 as usize as u32, ICON_ID))
+    }
 }
 
 thread_local! {
@@ -179,6 +187,13 @@ impl TrayHost {
         lock(&self.shared.store).icons().to_vec()
     }
 
+    /// The dock owns this entry even when Windows registers the icon only with Explorer.
+    pub fn show_own_icon(&self, show: bool) {
+        if let Some(TrayId::Window(hwnd, _)) = self.shared.own_icon_id() {
+            set_own_icon(&mut lock(&self.shared.store), hwnd, show);
+        }
+    }
+
     /// Where the icons are on screen now (only those shown).
     pub fn set_rects(&self, rects: Vec<(TrayId, RectI)>) {
         *lock(&self.shared.rects) = rects;
@@ -225,6 +240,23 @@ impl Drop for TrayHost {
 /// A lock that survives a panic elsewhere (the data stays usable).
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_own_icon(store: &mut TrayStore<Arc<OwnedIcon>>, hwnd: u32, show: bool) {
+    let mut message = TrayMsg { hwnd, uid: ICON_ID, ..Default::default() };
+    if show {
+        if store.icons().iter().any(|icon| icon.id == message.id()) {
+            return;
+        }
+        message.op = NIM_ADD;
+        message.flags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        message.callback = WM_APP_TRAY;
+        message.tip = ICON_TIP.to_owned();
+        store.apply(&message, copy_icon(notification_icon()), &exe_of(hwnd));
+    } else {
+        message.op = NIM_DELETE;
+        store.apply(&message, None, "");
+    }
 }
 
 fn come_first(hwnd: HWND) {
@@ -297,7 +329,8 @@ fn adopt_missing(shared: &Shared) {
 /// Takes the icons only Explorer holds; how many.
 fn adopt_from(shared: &Shared, explorer: HWND) -> usize {
     // Not under the lock: Explorer may be slow, and apps may be adding.
-    let known: Vec<TrayId> = lock(&shared.store).icons().iter().map(|i| i.id).collect();
+    let mut known: Vec<TrayId> = lock(&shared.store).icons().iter().map(|i| i.id).collect();
+    known.extend(shared.own_icon_id());
     let found = held::missing_icons(&settings::read_settings(), explorer, &known);
     let added = found.into_iter().filter(|i| lock(&shared.store).adopt(i.clone())).count();
     if added > 0 {
@@ -358,6 +391,11 @@ fn create_windows() -> Result<HWND, String> {
     let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
     let hwnd = unsafe { CreateWindowExW(ex, w!("Shell_TrayWnd"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance.into()), None) }
         .map_err(|e| format!("tray window: {e}"))?;
+    if crate::komet::elevated()
+        && let Err(e) = unsafe { ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None) }
+    {
+        log::debug(&format!("tray: accepting icons from regular apps failed: {e}"));
+    }
     let child = unsafe {
         CreateWindowExW(WINDOW_EX_STYLE(0), w!("TrayNotifyWnd"), w!(""), WS_CHILD, 0, 0, 0, 0, Some(hwnd), None, Some(instance.into()), None)
     };
@@ -433,7 +471,17 @@ fn on_copydata(wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// One `Shell_NotifyIcon` call: kept for our bar, then passed on so
 /// Windows' taskbar keeps the same icons.
 fn on_icon(m: &TrayMsg, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let icon = if m.flags & NIF_ICON != 0 && m.icon != 0 { copy_icon(m.icon) } else { None };
+    // Shell registration and notices still belong to Explorer. The local
+    // entry is updated directly from PixelPerch's own visibility setting.
+    if SHARED.with_borrow(|s| s.as_ref().and_then(|s| s.own_icon_id()) == Some(m.id())) {
+        return forward(WM_COPYDATA, wp, lp);
+    }
+    let hwnd = HWND(wide_handle(m.hwnd) as *mut _);
+    let callback = (m.flags & NIF_MESSAGE != 0).then_some(m.callback);
+    if !super::click::accepts_owner(hwnd, m.uid, callback) {
+        return forward(WM_COPYDATA, wp, lp);
+    }
+    let icon = if m.flags & NIF_ICON != 0 && m.icon != 0 { copy_icon(HICON(wide_handle(m.icon) as *mut _)) } else { None };
     let exe = if m.op == NIM_ADD { exe_of(m.hwnd) } else { String::new() };
     let Some((accepted, changed)) = SHARED.with_borrow(|s| s.as_ref().map(|s| lock(&s.store).apply(m, icon, &exe))) else {
         return forward(WM_COPYDATA, wp, lp);
@@ -445,8 +493,8 @@ fn on_icon(m: &TrayMsg, wp: WPARAM, lp: LPARAM) -> LRESULT {
     LRESULT(accepted as isize)
 }
 
-fn copy_icon(v: u32) -> Option<Arc<OwnedIcon>> {
-    let copy = unsafe { CopyIcon(HICON(wide_handle(v) as *mut _)) }.ok()?;
+fn copy_icon(icon: HICON) -> Option<Arc<OwnedIcon>> {
+    let copy = unsafe { CopyIcon(icon) }.ok()?;
     Some(Arc::new(OwnedIcon(copy.0 as isize)))
 }
 
@@ -492,6 +540,28 @@ pub fn rect_answer(what: u32, rect: Option<RectI>) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixelperch_keeps_one_dock_icon_even_without_a_shell_registration() {
+        let mut store = TrayStore::default();
+        let hwnd = 0;
+        let own = TrayId::Window(hwnd, ICON_ID);
+        let other = TrayMsg { hwnd: 1, op: NIM_ADD, ..Default::default() };
+        store.apply(&other, None, "another-app.exe");
+
+        set_own_icon(&mut store, hwnd, true);
+        set_own_icon(&mut store, hwnd, true);
+        assert_eq!(store.icons().len(), 2);
+        let (_, overflow) = super::super::split_icons(store.icons(), |_| false);
+        let icon = overflow.iter().find(|icon| icon.id == own).unwrap();
+        assert_eq!(icon.callback, WM_APP_TRAY);
+        assert_eq!(icon.tip, ICON_TIP);
+        assert!(!icon.hidden);
+
+        set_own_icon(&mut store, hwnd, false);
+        assert_eq!(store.icons().len(), 1);
+        assert_eq!(store.icons()[0].id, other.id());
+    }
 
     #[test]
     fn an_icon_rect_is_answered_as_corner_then_size() {

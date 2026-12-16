@@ -168,7 +168,7 @@ impl Host {
             return;
         }
         self.move_tray_icon(false, from, to);
-        self.redraw(i);
+        self.redraw_tray_bars();
         self.set_hover(i, Some(BarHit::Tray(to)));
     }
 
